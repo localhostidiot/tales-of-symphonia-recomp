@@ -1,0 +1,41 @@
+# Credits, dependencies and references
+
+Thank you to everyone building open GameCube and handheld tooling. This is an independent unofficial port, not an original implementation of the game or a new recompiler project.
+
+## Core technology and direct dependencies
+
+- **[Producdevity / Gekko Recomp](https://github.com/Producdevity/gekko-recomp)** (also originally linked as [gc-recomp](https://github.com/Producdevity/gc-recomp)): original static recompiler, ARM64 backend, guest runtime, device interfaces and SDL/GLES frontend. GPL-3.0. The upstream also credits [kirklandsig/h700-ports](https://github.com/kirklandsig/h700-ports) for parts of the AArch64 translator and memory layout, the PowerPC/750CL architecture documentation, YAGCD, Dolphin SDK interface documentation and GameCube decompilation projects including [doldecomp/sms](https://github.com/doldecomp/sms) and [Moddimation/Yasiki](https://github.com/Moddimation/Yasiki).
+- **[Producdevity / Starlet](https://github.com/Producdevity/starlet)**: GX / GLES renderer, disc and card implementations, DSP/audio, controller and host support. GPL-3.0.
+- **[Producdevity / SBC Handheld Development Skill](https://github.com/Producdevity/sbc-handheld-development-skill)**: native handheld build, packaging, testing and deployment guidance.
+- **[Producdevity / SBC Port Overlay](https://github.com/Producdevity/sbc-port-overlay)**: settings and performance display support.
+- **[TarikBC / ZyperOS](https://github.com/tarikbc/ZyperOS)**, **[PortMaster](https://github.com/PortsMaster/PortMaster-New)**, [Buildroot](https://buildroot.org/), [Linux](https://kernel.org/), [Mesa / Panfrost](https://docs.mesa3d.org/drivers/panfrost.html), and [Khronos OpenGL ES](https://www.khronos.org/opengles/): target handheld OS, port ecosystem, toolchain, graphics stack and interface.
+- [SDL2](https://github.com/libsdl-org/SDL): SDL2 input/audio/window services; zlib license. [ALSA](https://www.alsa-project.org/) host audio backend.
+- [Zstandard](https://github.com/facebook/zstd): compressed disc support via Starlet; upstream dual BSD/GPL terms.
+- [fmt](https://github.com/fmtlib/fmt): formatting support (MIT).
+- [Dolphin Emulator](https://github.com/dolphin-emu/dolphin): DSP low-level replay/reference and RVZ format documentation; individual license notices apply. This project does not run the entire game in Dolphin.
+- [Tilka / HVQM4](https://github.com/Tilka/hvqm4) and hcs/flacs: publicly licensed HVQM4 video decoder research and original H4M audio decoder work; LGPL-2.0-or-later. See [decoder notice](research/production-hooks/movie/NOTICE.md).
+- [GCC](https://gcc.gnu.org/), [CMake](https://cmake.org/), [Ninja](https://ninja-build.org/), [QEMU](https://www.qemu.org/), [LLVM](https://llvm.org/) and [Python](https://www.python.org/): compilation, profiling, differential verification and build tooling.
+
+Dependency revisions are recorded in [dependencies.json](dependencies.json). Their licenses and copyright notices remain with the upstream repositories; this source export does not relicense those projects.
+
+## Game-specific and comparative research references
+
+The following resources helped inspect formats, runtime behavior or alternative compiler architectures. They are **references**, not claims their code is integrated in the public baseline.
+
+- [To-Recomp/tos-recomp](https://github.com/To-Recomp/tos-recomp) and [To-Recomp/gcrecomp](https://github.com/To-Recomp/gcrecomp): prior Tales recompilation and GameCube tooling reference.
+- [vs-sr-dev/gc-talesofsymphonia-doc](https://github.com/vs-sr-dev/gc-talesofsymphonia-doc): structural documentation and asset/archive compression research.
+- [GameCube/Wii Decompilation (doldecomp)](https://github.com/doldecomp), [encounter/decomp-toolkit](https://github.com/encounter/decomp-toolkit), [sp00nznet/gcrecomp](https://github.com/sp00nznet/gcrecomp), [ExpansionPak/DolRecomp](https://github.com/ExpansionPak/DolRecomp), [ethannicholas/gcn-recomp](https://github.com/ethannicholas/gcn-recomp): executable, relocation, analysis and alternative backend research.
+- [rowanG077/Resonance](https://github.com/rowanG077/Resonance): battle state/encounter structure reference used for matched test methodology.
+- [MolotovMan1263/competingworlds-recomp](https://github.com/MolotovMan1263/competingworlds-recomp): comparative research.
+- [Tales of Symphonia speedrun guides](https://www.speedrun.com/tos/guides/xhyge): progression and test-route reference.
+- [Custom Robo port work](https://github.com/localhostidiot/custo-robot): earlier related handheld controller/packaging and optimization experiments.
+- Original GameCube game: developed by Namco Tales Studio and published by Namco; associated rights and trademarks belong to their respective holders (including Bandai Namco Entertainment and Nintendo). No game content is distributed.
+
+## Shared upstream work
+
+- [Gekko Recomp PR #2: GCC portability](https://github.com/Producdevity/gekko-recomp/pull/2)
+- [Starlet PR #3: GLES vertex-material handling](https://github.com/Producdevity/starlet/pull/3)
+- [Starlet PR #4: ARM64 AX audio mixing](https://github.com/Producdevity/starlet/pull/4)
+- [Gekko Recomp issue #1: graphics-memory lifetime reproducer](https://github.com/Producdevity/gekko-recomp/issues/1)
+
+Port integration and testing: localhostidiot, with OpenAI Codex assistance. No endorsement or affiliation is implied.

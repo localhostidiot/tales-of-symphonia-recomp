@@ -1,0 +1,668 @@
+diff --git a/frontend/include/gcrt/frontend.hpp b/frontend/include/gcrt/frontend.hpp
+index 3876b51..3a2cfa0 100644
+--- a/frontend/include/gcrt/frontend.hpp
++++ b/frontend/include/gcrt/frontend.hpp
+@@ -30,6 +30,7 @@ struct GameInfo {
+     // GlesLimits::queued_tasks; 0 keeps Starlet's default. Deeper queues ride out slow frames at
+     // the cost of input lag.
+     unsigned queued_tasks = 0;
++    bool exact_translation = false;
+ };
+ 
+ // Command line:
+diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
+index 1401fbe..fcfd21b 100644
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -1,3 +1,4 @@
++#include "dynamic_resolution.hpp"
+ #include "gcrt/frontend.hpp"
+ 
+ #include "gcrt/devices.hpp"
+@@ -399,6 +400,9 @@ struct Audio {
+ 
+ struct Pads {
+     InputScript script;
++    InputScript qa_live;
++    const char* qa_pad_file = std::getenv("TOS_QA_PAD_FILE");
++    std::uint64_t qa_pad_read = 0;
+     // --nav PLAN: port 0 follows a route plan steered by guest RAM (tools/nav.hpp).
+     gcnav::Controller nav;
+     bool navigating = false;
+@@ -446,6 +450,19 @@ struct Pads {
+         p = sampled;
+         if (navigating) nav.apply((now_ns() - start) / 1e9, p);
+         else if (script.active()) script.apply((now_ns() - start) / 1e9, p);
++        if (qa_pad_file) {
++            const std::uint64_t now = now_ns();
++            if (now - qa_pad_read >= 75000000ull) {
++                qa_pad_read = now;
++                std::ifstream file(qa_pad_file);
++                std::string contents, error;
++                if (std::getline(file, contents) && !contents.empty()) {
++                    InputScript next;
++                    if (next.parse("0:" + contents, error)) qa_live = std::move(next);
++                }
++            }
++            qa_live.apply(0.0, p);
++        }
+         return p;
+     }
+     // After SDL_Init, on the thread that pumps SDL's events.
+@@ -601,6 +618,11 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+         request.module_key = std::move(module_key);
+         if (game.symbols) request.symbols = game.symbols;
+         if (game.config) request.config = game.config;
++        request.exact = game.exact_translation;
++        if (const char* qa_mixed = std::getenv("TOS_QA_MIXED_CFG")) {
++            request.config = qa_mixed;
++            request.exact = false;
++        }
+         request.out = path;
+         std::atomic<std::size_t> done{0}, total{1};
+         std::atomic<bool> finished{false};
+@@ -736,10 +758,22 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     limits.efb.height = game.efb_height;
+     if (game.queued_tasks) limits.queued_tasks = game.queued_tasks;
+     limits.direct.shading = std::getenv("GCRT_SHADING_EXACT") ? sg::DirectShading::exact : sg::DirectShading::fast;
++    if (const char* scale = std::getenv("TOS_QA_RENDER_DIVISOR");
++        scale && std::strcmp(scale, "2") == 0 && limits.direct.shading == sg::DirectShading::fast) {
++        limits.render_divisor = 2;
++        log("GX: rendering at half internal width and height\n");
++    }
+     // Recompiled code writes guest RAM without telling the renderer.
+     limits.direct.stamp_resident_copies = true;
+     // Token handlers test single pixels (Sunshine: Mario's visibility marker, the sun's depth).
+     limits.direct.snapshot_scale = 1;
++    if (const char* value = std::getenv("TOS_QA_TEXTURE_MB")) {
++        const int mb = std::atoi(value);
++        if (mb >= 16 && mb <= 64)
++            limits.direct.texture_bytes = std::size_t(mb) << 20;
++    }
++    if (const char* reuse = std::getenv("TOS_QA_REUSE_SMALL_TEXTURES"))
++        limits.direct.reuse_small_textures = std::atoi(reuse) != 0;
+     limits.direct.program_cache = cache;
+     limits.direct.program_lists = {cache + "/programs.list"};
+     // The port's list of the game's programs, prebuilt at first launch.
+@@ -835,6 +869,15 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     };
+     static Stats stats;
+     static bool sampling = false;
++    const bool dynamic_resolution = std::getenv("GCRT_DYNAMIC_RESOLUTION") &&
++        limits.render_divisor == 1 && limits.direct.shading == sg::DirectShading::fast && !virtual_time && !no_draw;
++    const bool scale_test = dynamic_resolution && std::getenv("TOS_QA_DYN_TEST");
++    static ResolutionGovernor governor;
++    static std::atomic<int> current_resolution{1};
++    static std::atomic<bool> scale_pending{false};
++    static int last_resolution = 1;
++    static double last_video_rate = 0;
++    if (dynamic_resolution) log("GX: adaptive resolution enabled%s\n", scale_test ? " (QA speed injection)" : "");
+     options.retrace = [&, seconds, capture, capture_every, profile, profile_from, profile_gx, profile_gl](std::uint32_t xfb,
+                                                                                                            std::uint64_t field) {
+         if (profile && !sampling && now_ns() - stats.start >= static_cast<std::uint64_t>(profile_from * 1e9)) {
+@@ -893,6 +936,32 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+             const auto& s = gx_stats();
+             std::uint64_t cpu = thread_cpu_ns();
+             double secs = (now - stats.wall) / 1e9;
++            const double fields_per_sec = (field - stats.fields) / secs;
++            if (dynamic_resolution) {
++                const double elapsed = (now - stats.start) / 1e9;
++                const double nominal = vi_nominal_field_rate();
++                const int current = current_resolution.load();
++                if (current != last_resolution) {
++                    governor.changed(elapsed, current);
++                    last_resolution = current;
++                }
++                const double speed = scale_test && elapsed >= 43.0 && elapsed < 65.0
++                    ? 0.93 : (last_video_rate == nominal && secs < 7.5 ? fields_per_sec / nominal : 0.0);
++                last_video_rate = nominal;
++                const int requested = governor.observe(elapsed, speed, current);
++                if (requested != current && !scale_pending.exchange(true)) {
++                    gx_post([requested, speed] {
++                        if (renderer.set_render_divisor(requested)) {
++                            current_resolution.store(requested);
++                            log("GX: internal resolution %s (speed sample %.1f%%)\n",
++                                requested == 2 ? "half" : "native", speed * 100.0);
++                        } else {
++                            log("GX: skipped internal resolution switch at this frame boundary\n");
++                        }
++                        scale_pending.store(false);
++                    });
++                }
++            }
+             double frames = static_cast<double>(s.display_copies - stats.copies);
+             const std::uint64_t gx_now = gx_cpu_ns;
+             double gx_ms = (gx_now - stats.gx) / 1e6;
+@@ -925,6 +994,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+                 (r.direct.geometry_misses - stats.gles.direct.geometry_misses) / f,
+                 (r.direct.geometry_validated_bytes - stats.gles.direct.geometry_validated_bytes) / 1024.0 / f,
+                 (ram_tracking_faults() - stats.faults) / f);
++            if (std::getenv("TOS_QA_TEXTURE_LOG"))
++                log("texture QA: %.1f mutated, %.1f new paletted, %.1f evicted, %.1f reused per frame; %.1f MiB, %zu entries, %.1f KiB hashed per frame\n",
++                    (d.texture_mutations - o.texture_mutations) / f,
++                    (d.qa_texture_new_paletted - o.qa_texture_new_paletted) / f,
++                    (d.qa_texture_evictions - o.qa_texture_evictions) / f, (d.small_texture_hits - o.small_texture_hits) / f,
++                    d.texture_bytes / 1048576.0, d.textures,
++                    (d.texture_hash_bytes - o.texture_hash_bytes) / 1024.0 / f);
+             if (const auto misses = r.region_misses - stats.gles.region_misses)
+                 log("snapshots: %.2f reads per frame outside the read-back region\n", misses / f);
+             if (const auto unready = r.direct.unready_draws - stats.gles.direct.unready_draws)
+@@ -954,6 +1030,20 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     std::string error;
+     // Input scripts and route plans count from the boot, after translation and shader preparation.
+     pads.start = now_ns();
++    if (const char* value = std::getenv("TOS_QA_REPORT_AT")) {
++        unsigned report_at = static_cast<unsigned>(std::atoi(value));
++        if (report_at > 8) {
++            pthread_t boot_thread = pthread_self();
++            std::thread([report_at, boot_thread] {
++                std::this_thread::sleep_for(std::chrono::seconds(report_at - 6));
++                sampler_start_thread(boot_thread, 400);
++                std::this_thread::sleep_for(std::chrono::seconds(6));
++                log("Tales QA: live profile around %u s\n", report_at);
++                sampler_report(24);
++                std::fflush(stderr);
++            }).detach();
++        }
++    }
+     boot(options, error);
+     log("%s: %s\n", game.title, error.c_str());
+     return 1;
+diff --git a/recompiler/image.cpp b/recompiler/image.cpp
+index 2abe433..75cee0e 100644
+--- a/recompiler/image.cpp
++++ b/recompiler/image.cpp
+@@ -150,6 +150,13 @@ bool load_config(const std::string& path, Config& out, std::string& error) {
+             std::string name;
+             words >> name;
+             out.hle[a] = name;
++        } else if (kind == "entry") {
++            std::string name;
++            if (!(words >> name)) {
++                error = path + ":" + std::to_string(number) + ": missing entry hook";
++                return false;
++            }
++            out.entry[a] = name;
+         } else if (kind == "wrap") {
+             std::string name;
+             words >> name;
+diff --git a/recompiler/image.hpp b/recompiler/image.hpp
+index e0c82e4..c9aa964 100644
+--- a/recompiler/image.hpp
++++ b/recompiler/image.hpp
+@@ -47,6 +47,7 @@ bool load_dtk_symbols(const std::string& path, std::vector<FunctionSymbol>& out,
+ 
+ // Per-game recompiler configuration, one directive per line:
+ //   hle ADDR NAME        replace the function with the runtime's hle_NAME(Ctx*)
++//   entry ADDR NAME      call hle_NAME(Ctx*, ADDR) before the original function
+ //   wrap ADDR NAME       call the runtime's wrap_NAME(Ctx*, original) in its place
+ //   save_context ADDR    calls to ADDR return twice (OSSaveContext semantics)
+ //   function ADDR SIZE [NAME]  add or resize a function
+@@ -54,7 +55,7 @@ bool load_dtk_symbols(const std::string& path, std::vector<FunctionSymbol>& out,
+ //   skip ADDR            do not recompile the function at ADDR
+ struct Config {
+     std::map<std::uint32_t, std::string> hle;
+-    std::map<std::uint32_t, std::string> wrap;
++    std::map<std::uint32_t, std::string> wrap, entry;
+     std::map<std::uint32_t, bool> save_context;
+     std::vector<FunctionSymbol> functions;
+     std::map<std::uint32_t, bool> exact;
+diff --git a/recompiler/main.cpp b/recompiler/main.cpp
+index f4dcff5..cdcfe9d 100644
+--- a/recompiler/main.cpp
++++ b/recompiler/main.cpp
+@@ -140,11 +140,17 @@ int main(int argc, char** argv) {
+             if (nat->save_context) program.save_context.insert(f.start);
+         }
+         if (const gcr::Native* nat = f.hle.empty() ? gcr::entry_for(image, f.start, f.end) : nullptr) f.entry = nat->name;
++        if (auto e = config.entry.find(f.start); e != config.entry.end()) f.entry = e->second;
+         if (auto w = config.wrap.find(f.start); w != config.wrap.end()) f.wrap = w->second;
+         f.exact = exact || config.exact.count(f.start);
+     }
+     for (auto& [a, h] : config.hle)
+         if (!program.by_start.count(a)) die("hle target is not a function: " + h);
++    for (auto& [a, h] : config.entry) {
++        const auto target = program.by_start.find(a);
++        if (target == program.by_start.end() || !program.functions[target->second].hle.empty() ||
++            !program.functions[target->second].wrap.empty()) die("entry hook needs a translated function body: " + h);
++    }
+     for (auto& [a, v] : config.save_context) program.save_context.insert(a);
+ 
+     // Data words that point into text: jump-table and callback candidates.
+diff --git a/recompiler/natives.hpp b/recompiler/natives.hpp
+index d96eff5..00ae33c 100644
+--- a/recompiler/natives.hpp
++++ b/recompiler/natives.hpp
+@@ -54,6 +54,8 @@ inline const std::vector<Native>& natives() {
+         {"Nop", 6, 0xd627d276e5f441cdull},
+         // PSMTXConcat, with Unit01 at 0x804D7EC0 (verified {0, 1}).
+         {"PSMTXConcat", 51, 0xe1920cf46b2e6ba9ull, 0x801E1C00u},
++        // Tales of Symphonia US: same routine with Unit01 at 0x8035A230 ({0, 1}).
++        {"PSMTXConcat", 51, 0xcb8c89ed461ac450ull},
+         // PSVEC functions. Normalize reads its constants through r2.
+         {"PSVECAdd", 9, 0x4e12e953c55ebcc6ull, 0x801E2604u},
+         {"PSVECSubtract", 9, 0xc512e4a523a86756ull, 0x801E2628u},
+diff --git a/recompiler/program.cpp b/recompiler/program.cpp
+index b24b997..e603528 100644
+--- a/recompiler/program.cpp
++++ b/recompiler/program.cpp
+@@ -102,6 +102,7 @@ bool build_program(const Image& image, const std::vector<FunctionSymbol>& symbol
+         }
+         if (const Native* nat = options.natives && f.hle.empty() ? entry_for(image, f.start, f.end) : nullptr)
+             f.entry = nat->name;
++        if (auto e = config.entry.find(f.start); e != config.entry.end()) f.entry = e->second;
+         if (auto w = config.wrap.find(f.start); w != config.wrap.end()) f.wrap = w->second;
+         f.exact = options.exact || config.exact.count(f.start);
+     }
+@@ -119,6 +120,14 @@ bool build_program(const Image& image, const std::vector<FunctionSymbol>& symbol
+             error = "hle target is not a function: " + h;
+             return false;
+         }
++    for (auto& [a, h] : config.entry) {
++        const auto target = program.by_start.find(a);
++        if (target == program.by_start.end() || !program.functions[target->second].hle.empty() ||
++            !program.functions[target->second].wrap.empty()) {
++            error = "entry hook needs a translated function body: " + h;
++            return false;
++        }
++    }
+     for (auto& [a, v] : config.save_context) program.save_context.insert(a);
+ 
+     // Data words that point into text: jump-table and callback candidates.
+diff --git a/runtime/include/gcrt/devices.hpp b/runtime/include/gcrt/devices.hpp
+index 7b1871f..31e884c 100644
+--- a/runtime/include/gcrt/devices.hpp
++++ b/runtime/include/gcrt/devices.hpp
+@@ -16,6 +16,7 @@ using RetraceHook = std::function<void(std::uint32_t framebuffer, std::uint64_t
+ void vi_init(RetraceHook, std::uint32_t retrace_wait = 0);
+ std::uint32_t vi_framebuffer();
+ bool vi_enabled();
++double vi_nominal_field_rate();
+ 
+ // Controller state for one port, in the bit layout the SI returns.
+ struct PadState {
+diff --git a/runtime/src/di.cpp b/runtime/src/di.cpp
+index d1eaed5..c7e5754 100644
+--- a/runtime/src/di.cpp
++++ b/runtime/src/di.cpp
+@@ -6,6 +6,8 @@
+ #include "starlet/disc/image.hpp"
+ 
+ #include <algorithm>
++#include <array>
++#include <unistd.h>
+ #include <cstdlib>
+ #include <cstring>
+ #include <vector>
+@@ -15,12 +17,67 @@ namespace {
+ 
+ std::unique_ptr<starlet::disc::DiscImage> disc;
+ std::unique_ptr<starlet::disc::GameVolume> volume;   // Wii only
++std::unique_ptr<starlet::disc::DiscImage> qa_alt_disc;
++std::string qa_lid_trigger;
++bool tos_auto_disc = false;
++std::uint8_t qa_inserted_index = 0;
++std::uint8_t qa_alt_index = 0;
+ 
+ struct DiscInterface final : Device {
+     std::uint32_t sr = 0, cvr = 0, cmd[3] = {}, mar = 0, length = 0, cr = 0, imm = 0, cfg = 0;
+     std::uint32_t stream_offset = 0, stream_length = 0;
+     bool streaming = false;
++    std::uint32_t qa_drive_error = 0;
++    bool qa_lid_test = false;
++    bool qa_first_id = false;
++    bool tos_swap_queued = false;
++    bool tos_wait_motor_stop = false;
++
++    void qa_poll_lid() {
++        // Only enabled in isolated QA. Wait for an explicit operator signal and
++        // let an in-flight command complete against the old disc first.
++        if ((cr & 1) || (!qa_lid_trigger.empty() && access(qa_lid_trigger.c_str(), F_OK) != 0)) {
++            schedule_in(100000000, [this] { qa_poll_lid(); });
++            return;
++        }
++        cvr |= 5;
++        streaming = false;
++        qa_lid_test = true;
++        interrupts_changed();
++        log("DI QA: cover opened for disc %u\n", unsigned(qa_inserted_index + 1));
++        schedule_in(1000000000, [this] {
++            if (qa_alt_disc) {
++                disc = std::move(qa_alt_disc);
++                qa_inserted_index = qa_alt_index;
++            }
++            head = 0;
++            cvr = (cvr & ~1u) | 4u;
++            qa_drive_error = 0;
++            qa_first_id = true;
++            interrupts_changed();
++            log("DI QA: cover closed with disc %u\n", unsigned(qa_inserted_index + 1));
++        });
++    }
++    bool requested_alt_disc(std::uint32_t addr) const {
++        if (!tos_auto_disc || tos_swap_queued || !qa_alt_disc ||
++            (addr >> 30) < 2 || !phys_ok(addr, 8))
++            return false;
++        const auto* id = phys(addr);
++        return std::memcmp(id, "GQSEAF", 6) == 0 && id[6] == qa_alt_index && id[7] == 0;
++    }
++    void queue_auto_swap() {
++        tos_swap_queued = true;
++        log("DI: Tales requested disc %u; scheduling virtual cover cycle\n", unsigned(qa_alt_index + 1));
++        schedule_in(700000000, [this] { qa_poll_lid(); });
++    }
+     bool fast = std::getenv("GCRT_FAST_DISC") != nullptr;
++    // Optional portable-title tuning: retain asynchronous drive timing and a
++    // normal transfer floor, rather than completing every read almost instantly.
++    const unsigned disc_rate = [] {
++        const char* v = std::getenv("GCRT_TOS_DISC_RATE");
++        return v && v[0] >= '2' && v[0] <= '4' && v[1] == '\0'
++            ? static_cast<unsigned>(v[0] - '0') : 1U;
++    }();
+ 
+     const char* name() const override { return "DI"; }
+     std::uint32_t read32(std::uint32_t o) override {
+@@ -121,9 +178,19 @@ struct DiscInterface final : Device {
+         std::uint64_t delay = 50000;
+         switch (command) {
+         case 0xA8: {
+-            std::uint64_t offset = std::uint64_t(cmd[1]) << 2;
++            if (qa_lid_test && (cvr & 1u)) {
++                qa_drive_error = 0x01023a00u;
++                error = true;
++                break;
++            }
++            const bool read_id = (cmd[0] & 0xffu) == 0x40u;
++            if (qa_first_id && read_id) {
++                qa_first_id = false;
++                log("DI QA: guest read the ID of disc %u\n", unsigned(qa_inserted_index + 1));
++            }
++            const std::uint64_t offset = read_id ? 0 : std::uint64_t(cmd[1]) << 2;
+             if (verbosity > 2) log("DI read %08llx+%x -> %08x\n", (unsigned long long)offset, cmd[2], mar);
+-            delay = fast ? 50000 : read_time(offset, length);
++            delay = fast ? 50000 : std::max<std::uint64_t>(50000, read_time(offset, length) / disc_rate);
+             // The data lands when the transfer completes.
+             schedule_in(delay, [this, offset] { dma_disc(offset); });
+             break;
+@@ -135,14 +202,22 @@ struct DiscInterface final : Device {
+             if (phys_ok(mar, 32)) std::memcpy(phys(mar), info, std::min<std::uint32_t>(length, 32));
+             break;
+         }
+-        case 0xE0: imm = 0; break;        // request error: none
++        case 0xE0:
++            imm = qa_lid_test && (cvr & 1u) ? 0x01023a00u : qa_drive_error;
++            qa_drive_error = 0;
++            break;
+         case 0xE1:                       // audio stream play/stop
+             streaming = !(cmd[0] & 0x00010000);
+             stream_offset = cmd[1] << 2;
+             stream_length = cmd[2];
+             break;
+         case 0xE2: imm = 0; break;        // audio status: idle
+-        case 0xE3: break;                 // stop motor
++        case 0xE3:                       // stop motor
++            if (tos_wait_motor_stop) {
++                tos_wait_motor_stop = false;
++                queue_auto_swap();
++            }
++            break;
+         case 0xE4: break;                 // audio buffer configuration
+         default:
+             log("DI: unknown command %08x %08x %08x\n", cmd[0], cmd[1], cmd[2]);
+@@ -203,6 +278,43 @@ bool di_open(const std::string& path, std::string& error) {
+                 return false;
+             }
+         }
++        const char* trigger = std::getenv("GCRT_TOS_QA_LID_FILE");
++        const char* automatic = std::getenv("GCRT_TOS_NEXT_DISC");
++        if (trigger || automatic) {
++            if (volume) {
++                error = "Tales disc handoff QA requires a GameCube image";
++                return false;
++            }
++            auto valid = [](const std::array<std::uint8_t, 0x440>& b) {
++                constexpr std::uint8_t sdk_magic[] = {0xc2, 0x33, 0x9f, 0x3d};
++                return std::memcmp(b.data(), "GQSEAF", 6) == 0 &&
++                       b[6] <= 1 && b[7] == 0 &&
++                       std::memcmp(b.data() + 0x1c, sdk_magic, 4) == 0;
++            };
++            starlet::disc::GameVolume current(*disc);
++            const auto a = current.boot();
++            if (!valid(a)) {
++                error = "Tales disc handoff QA needs a USA rev. 0 Tales of Symphonia image";
++                return false;
++            }
++            qa_inserted_index = a[6];
++            const char* alternate = automatic ? automatic : std::getenv("GCRT_TOS_QA_NEXT_DISC");
++            if (alternate) {
++                auto other = starlet::disc::open_disc_image(alternate);
++                starlet::disc::GameVolume candidate(*other);
++                const auto b = candidate.boot();
++                if (!valid(b) || a[6] == b[6] || current.main_dol() != candidate.main_dol()) {
++                    error = "Tales disc handoff QA rejected the alternate disc";
++                    return false;
++                }
++                qa_alt_index = b[6];
++                qa_alt_disc = std::move(other);
++            }
++            // Without an alternate, exercise opening and reinserting the same
++            // disc as a negative test. Do not pretend a disc change succeeded.
++            if (trigger) qa_lid_trigger = trigger;
++            tos_auto_disc = automatic && !trigger;
++        }
+     } catch (const starlet::disc::DiscError& e) {
+         error = e.what();
+         return false;
+@@ -210,6 +322,18 @@ bool di_open(const std::string& path, std::string& error) {
+     return true;
+ }
+ 
+-void di_init() { register_device(0x6000, 0x40, &di); }
++void di_init() {
++    register_device(0x6000, 0x40, &di);
++    if (!qa_lid_trigger.empty()) schedule_in(100000000, [] { di.qa_poll_lid(); });
++}
++
++// An entry hook leaves the original SDK call intact. Do not open the lid
++// unless it actually progresses to the drive's stop-motor command.
++extern "C" void hle_TosRequestDisc(gc_ctx* c, std::uint32_t) {
++    if (di.requested_alt_disc(c->r[4])) {
++        di.tos_wait_motor_stop = true;
++        schedule_in(5000000000ull, [] { di.tos_wait_motor_stop = false; });
++    }
++}
+ 
+ } // namespace gcrt
+diff --git a/runtime/src/dsp.cpp b/runtime/src/dsp.cpp
+index 3a57138..ae3a673 100644
+--- a/runtime/src/dsp.cpp
++++ b/runtime/src/dsp.cpp
+@@ -45,6 +45,7 @@ starlet::dsp::Options model_options() {
+ #endif
+     options.full_reads = recorder.active() || std::getenv("GCRT_DSP_PROBE");
+     options.skip_voices = std::getenv("GCRT_NOMIX") != nullptr;
++    options.experimental_gc_ax_worker = !options.render_inline && std::getenv("TOS_QA_AX_WORKER");
+     return options;
+ }
+ 
+@@ -57,6 +58,7 @@ enum : std::uint16_t {
+ constexpr std::uint32_t kInitCodeAddress = 0x01000000;
+ // The OS's audio init code (__OSInitAudioSystem, 128 bytes) mails 0x80544348 and halts.
+ constexpr std::uint32_t kOsInitCodeHash = 0x0F13C74C;
++constexpr std::uint32_t kOsInitCodeTalesHash = 0xD3D8D1AD;  // same 0x80544348 mailbox greeting
+ constexpr std::uint32_t kOsInitCodeSize = 0x80;
+ 
+ // The thread that delivers mails to the model: the guest's, from its first microcode on.
+@@ -103,7 +105,7 @@ struct ModelDsp {
+         boot_mails.clear();
+         if (loaded_code && phys_ok(kInitCodeAddress, kOsInitCodeSize)) {
+             const std::uint32_t hash = starlet::dsp::microcode_hash(phys(kInitCodeAddress), kOsInitCodeSize);
+-            if (hash == kOsInitCodeHash) {
++            if (hash == kOsInitCodeHash || hash == kOsInitCodeTalesHash) {
+                 out->send_mail(0x80544348, false);
+                 return;
+             }
+@@ -257,6 +259,8 @@ struct DspInterface final : Device {
+         bool halted_before = regs[5] & CR_HALT;
+         regs[5] = cr;
+         if ((v & CR_RES) && model_enabled) {
++            if (model.ucode) model.ucode->finish_pending();
++            if (model_options().experimental_gc_ax_worker) run_due_events();
+             from_dsp.clear();
+             from_dsp_valid = false;
+             to_dsp_pending = false;
+@@ -290,6 +294,7 @@ struct DspInterface final : Device {
+     }
+ 
+     void aram_dma() {
++        if (model.ucode) model.ucode->finish_pending();
+         std::uint32_t mm = ((std::uint32_t(regs[0x20 / 2]) << 16) | regs[0x22 / 2]) & 0x03FFFFE0u;
+         std::uint32_t ar = ((std::uint32_t(regs[0x24 / 2]) << 16) | regs[0x26 / 2]) & 0x03FFFFE0u;
+         std::uint32_t cnt = (std::uint32_t(regs[0x28 / 2]) << 16) | regs[0x2A / 2];
+@@ -363,6 +368,7 @@ struct DspInterface final : Device {
+         std::uint32_t frames = bytes / 4;
+         if (!frames) return;
+         if (sink && phys_ok(address, bytes)) {
++            if (model.ucode) model.ucode->finish_pending();
+             gx_before_dma(address, bytes, false);
+             std::vector<std::int16_t> samples(frames * 2);
+             const std::uint8_t* p = phys(address);
+diff --git a/runtime/src/dsp_lle.cpp b/runtime/src/dsp_lle.cpp
+index 887e37d..363164f 100644
+--- a/runtime/src/dsp_lle.cpp
++++ b/runtime/src/dsp_lle.cpp
+@@ -34,6 +34,16 @@ namespace {
+ 
+ constexpr std::uint64_t kDspHz = 81000000;   // CPU clock / 6
+ constexpr std::uint64_t kSliceNs = 250000;
++// Split whole seconds from the remainder before multiplying: the naive
++// ns * 81 MHz overflows uint64_t after about 228 seconds and stops the DSP.
++constexpr std::uint64_t dsp_cycles_at(std::uint64_t ns) {
++    constexpr std::uint64_t ns_per_second = 1000000000;
++    return (ns / ns_per_second) * kDspHz + ((ns % ns_per_second) * kDspHz) / ns_per_second;
++}
++static_assert(dsp_cycles_at(227737580000ull) == 18446743980ull);
++static_assert(dsp_cycles_at(227737600000ull) == 18446745600ull);
++static_assert(dsp_cycles_at(3600000000000ull) == 291600000000ull);
++
+ 
+ // The model's and the LLE's outputs for the same CPU input: mails in order, interrupts per
+ // render command, and every word each DMAs to main memory, paired by address in order.
+@@ -373,7 +383,7 @@ public:
+     }
+ 
+     void advance() override {
+-        const u64 target = (now_ns() - origin_) * kDspHz / 1000000000ull;
++        const u64 target = dsp_cycles_at(now_ns() - origin_);
+         if (target <= cycles_) return;
+         if (probing_) {
+             // One instruction per cycle, holding at a probe point the model has not reached.
+diff --git a/runtime/src/io.cpp b/runtime/src/io.cpp
+index 53a70e0..9745428 100644
+--- a/runtime/src/io.cpp
++++ b/runtime/src/io.cpp
+@@ -13,7 +13,7 @@ struct Mapping {
+     Device* device;
+ };
+ std::vector<Mapping> mappings;
+-GatherPipe* pipe = nullptr;
++GatherPipe* fifo_pipe = nullptr;
+ EfbAccess* efb = nullptr;
+ 
+ // Processor interface: interrupt cause and mask, CPU FIFO pointers, reset and revision.
+@@ -26,7 +26,7 @@ struct ProcessorInterface final : Device {
+         case 0x04: return mask;
+         case 0x0C: return fifo_base;
+         case 0x10: return fifo_end;
+-        case 0x14: return pipe ? pipe->write_pointer() : fifo_write;
++        case 0x14: return fifo_pipe ? fifo_pipe->write_pointer() : fifo_write;
+         case 0x24: return reset;
+         case 0x2C: return 0x20000000u;                // hardware revision
+         default: return 0;
+@@ -36,9 +36,9 @@ struct ProcessorInterface final : Device {
+         switch (o) {
+         case 0x00: latched &= ~v; interrupts_changed(); break;
+         case 0x04: mask = v; interrupts_changed(); break;
+-        case 0x0C: fifo_base = v & 0x03FFFFE0u; if (pipe) pipe->set_cpu_fifo(fifo_base, fifo_end, fifo_write); break;
+-        case 0x10: fifo_end = v & 0x03FFFFE0u; if (pipe) pipe->set_cpu_fifo(fifo_base, fifo_end, fifo_write); break;
+-        case 0x14: fifo_write = v & 0x07FFFFE0u; if (pipe) pipe->set_cpu_fifo(fifo_base, fifo_end, fifo_write); break;
++        case 0x0C: fifo_base = v & 0x03FFFFE0u; if (fifo_pipe) fifo_pipe->set_cpu_fifo(fifo_base, fifo_end, fifo_write); break;
++        case 0x10: fifo_end = v & 0x03FFFFE0u; if (fifo_pipe) fifo_pipe->set_cpu_fifo(fifo_base, fifo_end, fifo_write); break;
++        case 0x14: fifo_write = v & 0x07FFFFE0u; if (fifo_pipe) fifo_pipe->set_cpu_fifo(fifo_base, fifo_end, fifo_write); break;
+         case 0x24: reset = v; break;
+         default: break;
+         }
+@@ -84,7 +84,7 @@ Device* find(std::uint32_t ea, std::uint32_t& offset) {
+     return nullptr;
+ }
+ 
+-// Gathered bursts reach the pipe before any other hardware access can observe it.
++// Gathered bursts reach the fifo_pipe before any other hardware access can observe it.
+ void gather_sync() {
+     if (gc_gp.fill >= 32) gc_gather_burst();
+ }
+@@ -95,7 +95,7 @@ void gather_sync() {
+ 
+ void register_device(std::uint32_t base, std::uint32_t size, Device* device) { mappings.push_back({base, size, device}); }
+ void register_hollywood(Device* device) { hollywood = device; }
+-void set_gather_pipe(GatherPipe* p) { pipe = p; }
++void set_gather_pipe(GatherPipe* p) { fifo_pipe = p; }
+ void set_efb_access(EfbAccess* e) { efb = e; }
+ 
+ std::uint32_t pi_mask() { return pi_device.mask; }
+@@ -160,8 +160,8 @@ uint32_t gc_io_read32(uint32_t ea) {
+ void gc_io_write8(uint32_t ea, uint8_t v) {
+     if (gc_gather_store(ea, v, 1)) return;
+     gather_sync();
+-    if ((ea & 0xFFFFF000u) == 0xCC008000u && pipe) {
+-        pipe->write(&v, 1);
++    if ((ea & 0xFFFFF000u) == 0xCC008000u && fifo_pipe) {
++        fifo_pipe->write(&v, 1);
+         return;
+     }
+     unmapped("8-bit write", ea);
+@@ -170,9 +170,9 @@ void gc_io_write8(uint32_t ea, uint8_t v) {
+ void gc_io_write16(uint32_t ea, uint16_t v) {
+     if (gc_gather_store(ea, v, 2)) return;
+     gather_sync();
+-    if ((ea & 0xFFFFF000u) == 0xCC008000u && pipe) {
++    if ((ea & 0xFFFFF000u) == 0xCC008000u && fifo_pipe) {
+         std::uint8_t b[2] = {static_cast<std::uint8_t>(v >> 8), static_cast<std::uint8_t>(v)};
+-        pipe->write(b, 2);
++        fifo_pipe->write(b, 2);
+         return;
+     }
+     if ((ea >> 24) == 0xC8) {
+@@ -189,10 +189,10 @@ void gc_io_write16(uint32_t ea, uint16_t v) {
+ void gc_io_write32(uint32_t ea, uint32_t v) {
+     if (gc_gather_store(ea, v, 4)) return;
+     gather_sync();
+-    if ((ea & 0xFFFFF000u) == 0xCC008000u && pipe) {
++    if ((ea & 0xFFFFF000u) == 0xCC008000u && fifo_pipe) {
+         const std::uint8_t b[4] = {static_cast<std::uint8_t>(v >> 24), static_cast<std::uint8_t>(v >> 16),
+                                    static_cast<std::uint8_t>(v >> 8), static_cast<std::uint8_t>(v)};
+-        pipe->write(b, 4);
++        fifo_pipe->write(b, 4);
+         return;
+     }
+     if ((ea >> 24) == 0xC8) {
+@@ -215,7 +215,7 @@ void gc_gather_burst(void) {
+     std::memcpy(bursts, gc_gp.bytes, count * 32);
+     std::memmove(gc_gp.bytes, gc_gp.bytes + count * 32, carry);
+     gc_gp.fill = carry;
+-    if (pipe) pipe->burst(bursts, count);
++    if (fifo_pipe) fifo_pipe->burst(bursts, count);
+ }
+ 
+ void gc_io_write64(uint32_t ea, uint64_t v) {
+diff --git a/runtime/src/vi.cpp b/runtime/src/vi.cpp
+index 5b5742d..2321690 100644
+--- a/runtime/src/vi.cpp
++++ b/runtime/src/vi.cpp
+@@ -191,5 +191,6 @@ void vi_init(RetraceHook hook, std::uint32_t retrace_wait) {
+ std::uint32_t vi_framebuffer() { return vi.framebuffer(); }
+ std::uint32_t vi_framebuffer_width() { return (vi.regs[0x48 / 2] & 0x3FF) * 16; }
+ bool vi_enabled() { return vi.regs[1] & 1; }
++double vi_nominal_field_rate() { return 2e9 / vi.frame_ns(); }
+ 
+ } // namespace gcrt

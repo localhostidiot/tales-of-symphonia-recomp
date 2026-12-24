@@ -1,0 +1,639 @@
+--- a/frontend/src/frontend.cpp
++++ b/frontend/src/frontend.cpp
+@@ -1,3 +1,5 @@
++#include <fstream>
++#include "tos-pixel2-controls.hpp"
+ #include "gcrt/frontend.hpp"
+ 
+ #include "gcrt/devices.hpp"
+@@ -52,6 +54,11 @@
+ 
+ namespace gcrt {
+ namespace {
++alignas(64) std::atomic<std::uint64_t> qa_battle_swaps{0};
++static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
++}
++std::uint64_t qa_battle_swap_frames(){ return qa_battle_swaps.load(std::memory_order_relaxed); }
++namespace {
+ 
+ namespace sg = starlet::gx;
+ 
+@@ -87,6 +94,7 @@
+ extern "C" int __llvm_profile_write_file(void);
+ #endif
+ 
++extern "C" void tos_formation_dump();
+ void handle_quit() {
+     namespace host = starlet::host;
+     host::install_quit_signals();
+@@ -102,6 +110,7 @@
+     // The process leaves through _Exit, which skips the profile runtime's exit handler.
+     host::on_quit([] { __llvm_profile_write_file(); });
+ #endif
++    host::on_quit([] { tos_formation_dump(); });
+     host::exit_after_quit(std::chrono::milliseconds(500));
+ }
+ 
+@@ -411,6 +420,9 @@
+ 
+ struct Pads {
+     InputScript script;
++    InputScript qa_live;
++    const char* qa_pad_file = std::getenv("TOS_QA_PAD_FILE");
++    std::uint64_t qa_pad_read = 0;
+     // --nav PLAN: port 0 follows a route plan steered by guest RAM (tools/nav.hpp).
+     gcnav::Controller nav;
+     bool navigating = false;
+@@ -460,6 +472,19 @@
+         if (navigating) nav.apply((now_ns() - start) / 1e9, p);
+         else if (script.active()) script.apply((now_ns() - start) / 1e9, p);
+         if (adjust) adjust(p);
++        if (qa_pad_file) {
++            const std::uint64_t now = now_ns();
++            if (now - qa_pad_read >= 75000000ull) {
++                qa_pad_read = now;
++                std::ifstream file(qa_pad_file);
++                std::string contents, error;
++                if (std::getline(file, contents) && !contents.empty()) {
++                    InputScript next;
++                    if (next.parse("0:" + contents, error)) qa_live = std::move(next);
++                }
++            }
++            qa_live.apply(0.0, p);
++        }
+         return p;
+     }
+     // After SDL_Init, on the thread that pumps SDL's events.
+@@ -476,7 +501,10 @@
+         if (overlay::captured()) return p;
+ #endif
+         static const starlet::host::GameCubeMapping layout = mapping();
+-        const auto pad = starlet::host::to_gamecube(controllers->state(0), layout);
++        auto raw=controllers->state(0);
++        auto device_layout=layout;
++        if (std::getenv("TOS_PIXEL2_LABELS")) gcrt::tos_port::apply_pixel2(raw,device_layout);
++        const auto pad = starlet::host::to_gamecube(raw,device_layout);
+         std::uint16_t b = pad.buttons;
+         p.stick_x = static_cast<std::uint8_t>(128 + pad.stick_x);
+         p.stick_y = static_cast<std::uint8_t>(128 + pad.stick_y);
+@@ -788,6 +816,7 @@
+             write_ppm(path, rgba, w, h);
+         }
+         SDL_GL_SwapWindow(display.window);
++        qa_battle_swaps.fetch_add(1,std::memory_order_relaxed);
+     });
+     prepare_programs(renderer, display.window);
+     static StarletRenderer adapter(renderer, game.efb_height);
+--- a/runtime/src/gx_starlet.cpp
++++ b/runtime/src/gx_starlet.cpp
+@@ -1,7 +1,9 @@
+ #include "gcrt/gx_starlet.hpp"
++#include "world-cadence.hpp"
+ #include "gcrt/runtime.hpp"
+ #include "gcrt/sampler.hpp"
+ 
++#include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -15,6 +17,9 @@
+ namespace sg = starlet::gx;
+ 
+ GxStats stats;
++// QA-only single-writer mirror. No synchronization/waiting on guest thread.
++alignas(64) std::atomic<std::uint64_t> qa_drawn_frames{0};
++static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+ 
+ struct Xfb {
+     int width = 0, height = 0;
+@@ -76,11 +81,14 @@
+ };
+ DrawRate guest_rate;
+ bool draw_requested = false;
++tos_port::WorldCadence town_cadence;
+ 
+ // begin_draw_pass's answer in the stream: this value, plus 1 to draw, in a BP register the
+ // hardware does not have.
+ constexpr std::uint8_t kDrawPassBp = 0x7F;
+ constexpr std::uint32_t kDrawPass = 0x445000;
++constexpr std::uint32_t kTownPass = 0x544E00;
++constexpr std::uint32_t kTownEnd = 0x544E02;
+ 
+ struct Sink final : sg::CommandSink {
+     GxRenderer* renderer = nullptr;
+@@ -89,6 +97,9 @@
+     // Whether the current frame draws. A frame ends at its display copy; the next one goes by its
+     // draw pass (begin_draw_pass) if it has one.
+     DrawRate rate;
++    // A town marker owns at most the next actual display copy; restore on an unmatched end.
++    DrawRate before_town;
++    bool town_pending=false;
+ 
+     std::map<std::uint32_t, unsigned> copy_targets;
+     bool draw(const sg::State& state, const sg::Draw& d, sg::MemoryReader& memory) override {
+@@ -133,7 +144,20 @@
+     // its unused value 3. The hardware ignores the unused bits; anisotropy 3 samples as 4x.
+     bool filter_bp(const sg::State&, std::uint8_t address, std::uint32_t& value) override {
+         if (address == kDrawPassBp) {
++            if ((value & ~1u) == kTownPass) {
++                // Nested or repeated markers cannot retain an old pending scope.
++                if(town_pending)rate=before_town;
++                before_town=rate;town_pending=true;
++                rate.set(value&1,now_ns());
++                return false;
++            }
++            if(value==kTownEnd){
++                if(town_pending){rate=before_town;town_pending=false;}
++                return false;
++            }
+             if ((value & ~1u) != kDrawPass) return true;
++            // Existing world/battle marker supersedes a pending town pass.
++            town_pending=false;
+             rate.set(value & 1, now_ns());
+             return false;
+         }
+@@ -170,11 +194,13 @@
+             ++stats.display_copies;
+             if (rate.drawing) {
+                 ++stats.drawn_frames;
++                qa_drawn_frames.store(stats.drawn_frames, std::memory_order_relaxed);
+                 sg::DisplayCopy plan = sg::plan_display_copy(state, {source, size, stride, command & 3}, clear);
+                 xfbs[destination] = {plan.width, plan.height, plan.stride};
+                 if (draw_gap_ns) last_drawn_xfb = destination;
+                 if (renderer) renderer->display_copy(plan, destination);
+             }
++            town_pending=false;
+             if (draw_gap_ns) rate.next_frame();
+         } else if (rate.drawing) {
+             ++stats.texture_copies;
+@@ -293,10 +319,45 @@
+     return guest_rate.drawing;
+ }
+ 
++// QA world module only: independent 30-Hz cap. Use the existing in-stream private
++// marker, with a non-draining GP-link guard so it never enters a guest-recorded display list.
++bool qa_world_gp_linked();
++int qa_world_draw_pass_at(std::uint64_t now) {
++    if(draw_gap_ns!=1000000000ull/30 || !qa_world_gp_linked())return -1;
++    static tos_port::WorldCadence cadence;
++    const bool draw=cadence.admit(now,draw_gap_ns,draw_requested);
++    draw_requested=false;
++    guest_rate.set(draw,now);
++    const std::uint32_t value=kDrawPass | (draw?1u:0u);
++    for(const std::uint32_t byte:{0x61u,std::uint32_t(kDrawPassBp),value>>16,value>>8&0xff,value&0xff})
++        gc_gather_store(0xCC008000u,byte,1);
++    return draw?1:0;
++}
++int qa_world_draw_pass() { return qa_world_draw_pass_at(now_ns()); }
++// Only the scoped DOL town hook uses this policy. It does not alter guest_rate,
++// draw_requested, world cadence, guest clocks, or ordinary frame skipping.
++void qa_town_reset(){town_cadence={};}
++int qa_town_draw_pass_at(std::uint64_t now){
++    if(draw_gap_ns!=1000000000ull/30||!qa_world_gp_linked()){qa_town_reset();return -1;}
++    const bool draw=town_cadence.admit(now,draw_gap_ns);
++    const auto value=kTownPass|(draw?1u:0u);
++    for(const std::uint32_t byte:{0x61u,std::uint32_t(kDrawPassBp),value>>16,value>>8&0xff,value&0xff})
++        gc_gather_store(0xCC008000u,byte,1);
++    return draw?1:0;
++}
++int qa_town_draw_pass(){return qa_town_draw_pass_at(now_ns());}
++void qa_town_draw_end(){
++    if(draw_gap_ns!=1000000000ull/30||!qa_world_gp_linked()){qa_town_reset();return;}
++    for(const std::uint32_t byte:{0x61u,std::uint32_t(kDrawPassBp),kTownEnd>>16,kTownEnd>>8&0xff,kTownEnd&0xff})
++        gc_gather_store(0xCC008000u,byte,1);
++}
++
++
+ void request_draw_pass() { draw_requested = draw_gap_ns != 0; }
+ 
+ GxBackend* starlet_backend(GxRenderer* renderer, StarletOptions options) { return new Backend(renderer, options); }
+ const GxStats& gx_stats() { return stats; }
++std::uint64_t qa_battle_drawn_frames() { return qa_drawn_frames.load(std::memory_order_relaxed); }
+ 
+ bool xfb_info(std::uint32_t address, int& width, int& height, std::size_t& stride) {
+     auto it = xfbs.find(address);
+--- a/runtime/src/di.cpp
++++ b/runtime/src/di.cpp
+@@ -6,6 +6,9 @@
+ #include "starlet/disc/image.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <array>
++#include <unistd.h>
+ #include <cstdlib>
+ #include <cstring>
+ #include <vector>
+@@ -15,12 +18,133 @@
+ 
+ std::unique_ptr<starlet::disc::DiscImage> disc;
+ std::unique_ptr<starlet::disc::GameVolume> volume;   // Wii only
++std::unique_ptr<starlet::disc::DiscImage> qa_alt_disc;
++std::string qa_lid_trigger;
++bool tos_auto_disc = false;
++bool tos_movie_disc = false;
++unsigned movie_mask=0,qa_alt_movie_mask=0,movie_epoch=1;
++std::atomic<std::uint64_t> tos_movie_until{0};
++struct MovieRange { std::uint64_t begin, size; const char* name; };
++constexpr MovieRange movies[2][6] = {
++    {{3047424,64464081,"as1"},{67534848,110305605,"op"},{177864704,23593525,"s01"},{201490432,8601361,"s03"},{210108416,8479315,"s07"},{218595328,16052914,"s08"}},
++    {{3047424,28191454,"as2"},{31260672,141353314,"as3"},{172621824,69230062,"op"},{241860608,16157105,"s09"},{258048000,15223242,"s10"},{0,0,nullptr}}
++};
++
++#include "packet-map.hpp"
++unsigned verified_movies(starlet::disc::DiscImage& img,unsigned idx){
++ if(idx>1)return 0; unsigned mask=0;
++ try{starlet::disc::GameVolume v(img);auto dol=v.main_dol();std::uint64_t h=0xcbf29ce484222325ull;for(auto x:dol){h^=x;h*=0x100000001b3ull;}if(h!=0x74d7fe2084a67ddeull)return 0;}catch(const starlet::disc::DiscError&){return 0;}
++ for(unsigned i=0;i<6;i++){const auto&m=movies[idx][i];if(!m.size)continue;
++  std::uint8_t h[68]; try{img.read(m.begin,h,sizeof(h));if(!std::memcmp(h,movie_headers[idx][i],sizeof(h)))mask|=1u<<i;}catch(const starlet::disc::DiscError&){}
++ }return mask;
++}
++struct MovieReadCoverage {
++ std::vector<std::pair<std::uint32_t,std::uint32_t>> intervals;
++ std::uint64_t unique=0;
++ std::uint32_t prefix() const { return !intervals.empty() && intervals.front().first==0 ? intervals.front().second:0; }
++ void add(std::uint32_t lo,std::uint32_t hi) {
++  if(lo>=hi)return;
++  auto it=std::lower_bound(intervals.begin(),intervals.end(),lo,[](const auto&i,std::uint32_t k){return i.second<k;});
++  auto start=it;
++  while(it!=intervals.end()&&it->first<=hi){lo=std::min(lo,it->first);hi=std::max(hi,it->second);unique-=it->second-it->first;++it;}
++  auto where=intervals.erase(start,it);intervals.insert(where,{lo,hi});unique+=hi-lo;
++ }
++};
++struct MovieReadProgress {
++ const MovieRange* movie=nullptr; unsigned disc=0,ordinal=0,session=0,reads=0,wraps=0;
++ std::uint64_t start=0,last_log=0,total=0;std::uint32_t last_lo=0,last_hi=0;MovieReadCoverage coverage;
++};
++MovieReadProgress movie_progress;
++void report_movie_progress(const char* reason,std::uint64_t now){
++ auto&p=movie_progress;if(!p.movie)return;auto prefix=p.coverage.prefix();unsigned frames=0,audio=0,count=0,us=0;
++ {const auto&m=exact_packets[p.disc][p.ordinal];frames=unsigned(std::upper_bound(m.video,m.video+m.count,prefix)-m.video);audio=unsigned(std::upper_bound(m.audio,m.audio+m.count,prefix)-m.audio);count=m.count;us=m.us;}
++ log("HVQM DMA %s: disc=%u movie=%s session=%u wall_ms=%llu read_count=%u last=%x..%x prefix=%u/%llu unique=%llu repeat_bytes=%llu wraps=%u source_video_packets=%u/%u source_audio_packets=%u source_ms=%llu\n",reason,p.disc+1,p.movie->name,p.session,(unsigned long long)((now-p.start)/1000000),p.reads,p.last_lo,p.last_hi,prefix,(unsigned long long)p.movie->size,(unsigned long long)p.coverage.unique,(unsigned long long)(p.total-p.coverage.unique),p.wraps,frames,count,audio,(unsigned long long)(std::uint64_t(frames)*us/1000));p.last_log=now;
++}
++void movie_dma_progress(std::uint64_t offset,unsigned size,unsigned disc_idx){
++ static const bool enabled=std::getenv("TOS_QA_MOVIE_PROGRESS")!=nullptr;
++ if(!enabled||!tos_movie_disc||disc_idx>1||!size)return;const auto now=now_ns();
++ for(unsigned i=0;i<6;++i){const auto&m=movies[disc_idx][i];if(!(movie_mask&(1u<<i))||!m.size||offset>=m.begin+m.size||offset+size<=m.begin)continue;
++  const auto lo=std::uint32_t(std::max(offset,m.begin)-m.begin),hi=std::uint32_t(std::min(offset+size,m.begin+m.size)-m.begin);auto&p=movie_progress;
++  const bool restart=p.movie==&m&&lo==0&&p.coverage.prefix()>m.size/10&&p.last_lo>m.size/20;
++  if(p.movie!=&m||restart){report_movie_progress(restart?"possible_wrap_previous":"leave",now);const unsigned next=p.session+1;p=MovieReadProgress{};p.movie=&m;p.disc=disc_idx;p.ordinal=i;p.session=next;p.start=now;}
++  const auto before=p.coverage.prefix();if(p.reads&&lo+0x20000u<p.last_lo)++p.wraps;p.coverage.add(lo,hi);p.total+=hi-lo;++p.reads;p.last_lo=lo;p.last_hi=hi;
++  bool final_packet=false;{const auto&a=exact_packets[disc_idx][i];final_packet=before<a.video[a.count-1]&&p.coverage.prefix()>=a.video[a.count-1];}
++  if(p.reads==1||final_packet||now-p.last_log>=5000000000ull)report_movie_progress(final_packet?"last_video_loaded":p.reads==1?"start":"progress",now);return;
++ }
++}
++
++void tos_movie_read(std::uint64_t offset, unsigned size, unsigned idx) {
++    static const bool enabled = std::getenv("TOS_VIDEO_EXACT") != nullptr;
++    if (!enabled || !tos_movie_disc || idx>1 || !size) return;
++    for (const auto& movie:movies[idx]) {
++        if (!movie.size || offset < movie.begin || offset >= movie.begin+movie.size) continue;
++        const auto now=now_ns();
++        const auto prior=tos_movie_until.exchange(now+2000000000ull,std::memory_order_relaxed);
++        if (prior<now) log("TOS movie cadence: %s disc %u at offset %llx\n", movie.name,idx+1,(unsigned long long)offset);
++        return;
++    }
++}
++
++std::uint8_t qa_inserted_index = 0;
++std::uint8_t qa_alt_index = 0;
+ 
+ struct DiscInterface final : Device {
+     std::uint32_t sr = 0, cvr = 0, cmd[3] = {}, mar = 0, length = 0, cr = 0, imm = 0, cfg = 0;
+     std::uint32_t stream_offset = 0, stream_length = 0;
+     bool streaming = false;
++    std::uint32_t qa_drive_error = 0;
++    bool qa_lid_test = false;
++    bool qa_first_id = false;
++    bool tos_swap_queued = false;
++    bool tos_wait_motor_stop = false;
++
++    void qa_poll_lid() {
++        // Only enabled in isolated QA. Wait for an explicit operator signal and
++        // let an in-flight command complete against the old disc first.
++        if ((cr & 1) || (!qa_lid_trigger.empty() && access(qa_lid_trigger.c_str(), F_OK) != 0)) {
++            schedule_in(100000000, [this] { qa_poll_lid(); });
++            return;
++        }
++        cvr |= 5;
++        const unsigned saved_movie_mask=movie_mask;movie_mask=0;++movie_epoch;tos_movie_until.store(0,std::memory_order_relaxed);movie_progress=MovieReadProgress{};
++        streaming = false;
++        qa_lid_test = true;
++        interrupts_changed();
++        log("DI QA: cover opened for disc %u\n", unsigned(qa_inserted_index + 1));
++        schedule_in(1000000000, [this,saved_movie_mask] {
++            movie_mask=saved_movie_mask;
++            if (qa_alt_disc) {
++                disc = std::move(qa_alt_disc);
++                qa_inserted_index = qa_alt_index;movie_mask=qa_alt_movie_mask;
++            }
++            head = 0;
++            cvr = (cvr & ~1u) | 4u;
++            qa_drive_error = 0;
++            qa_first_id = true;
++            interrupts_changed();
++            log("DI QA: cover closed with disc %u\n", unsigned(qa_inserted_index + 1));
++        });
++    }
++    bool requested_alt_disc(std::uint32_t addr) const {
++        if (!tos_auto_disc || tos_swap_queued || !qa_alt_disc ||
++            (addr >> 30) < 2 || !phys_ok(addr, 8))
++            return false;
++        const auto* id = phys(addr);
++        return std::memcmp(id, "GQSEAF", 6) == 0 && id[6] == qa_alt_index && id[7] == 0;
++    }
++    void queue_auto_swap() {
++        tos_swap_queued = true;
++        log("DI: Tales requested disc %u; scheduling virtual cover cycle\n", unsigned(qa_alt_index + 1));
++        schedule_in(700000000, [this] { qa_poll_lid(); });
++    }
+     bool fast = std::getenv("GCRT_FAST_DISC") != nullptr;
++    // Optional portable-title tuning: retain asynchronous drive timing and a
++    // normal transfer floor, rather than completing every read almost instantly.
++    const unsigned disc_rate = [] {
++        const char* v = std::getenv("GCRT_TOS_DISC_RATE");
++        return v && v[0] >= '2' && v[0] <= '4' && v[1] == '\0'
++            ? static_cast<unsigned>(v[0] - '0') : 1U;
++    }();
+ 
+     const char* name() const override { return "DI"; }
+     std::uint32_t read32(std::uint32_t o) override {
+@@ -98,6 +222,7 @@
+         bounce.resize(length);
+         if (!disc_read(offset, bounce.data(), length)) fatal("disc read %llx+%x failed", (unsigned long long)offset, length);
+         std::memcpy(phys(mar), bounce.data(), length);
++        movie_dma_progress(offset,length,qa_inserted_index);
+     }
+     std::vector<std::uint8_t> bounce;
+ 
+@@ -121,9 +246,20 @@
+         std::uint64_t delay = 50000;
+         switch (command) {
+         case 0xA8: {
+-            std::uint64_t offset = std::uint64_t(cmd[1]) << 2;
++            if (qa_lid_test && (cvr & 1u)) {
++                qa_drive_error = 0x01023a00u;
++                error = true;
++                break;
++            }
++            const bool read_id = (cmd[0] & 0xffu) == 0x40u;
++            if (qa_first_id && read_id) {
++                qa_first_id = false;
++                log("DI QA: guest read the ID of disc %u\n", unsigned(qa_inserted_index + 1));
++            }
++            const std::uint64_t offset = read_id ? 0 : std::uint64_t(cmd[1]) << 2;
++            if (!read_id) tos_movie_read(offset,length,qa_inserted_index);
+             if (verbosity > 2) log("DI read %08llx+%x -> %08x\n", (unsigned long long)offset, cmd[2], mar);
+-            delay = fast ? 50000 : read_time(offset, length);
++            delay = fast ? 50000 : std::max<std::uint64_t>(50000, read_time(offset, length) / disc_rate);
+             // The data lands when the transfer completes.
+             schedule_in(delay, [this, offset] { dma_disc(offset); });
+             break;
+@@ -135,14 +271,22 @@
+             if (phys_ok(mar, 32)) std::memcpy(phys(mar), info, std::min<std::uint32_t>(length, 32));
+             break;
+         }
+-        case 0xE0: imm = 0; break;        // request error: none
++        case 0xE0:
++            imm = qa_lid_test && (cvr & 1u) ? 0x01023a00u : qa_drive_error;
++            qa_drive_error = 0;
++            break;
+         case 0xE1:                       // audio stream play/stop
+             streaming = !(cmd[0] & 0x00010000);
+             stream_offset = cmd[1] << 2;
+             stream_length = cmd[2];
+             break;
+         case 0xE2: imm = 0; break;        // audio status: idle
+-        case 0xE3: break;                 // stop motor
++        case 0xE3:                       // stop motor
++            if (tos_wait_motor_stop) {
++                tos_wait_motor_stop = false;
++                queue_auto_swap();
++            }
++            break;
+         case 0xE4: break;                 // audio buffer configuration
+         default:
+             log("DI: unknown command %08x %08x %08x\n", cmd[0], cmd[1], cmd[2]);
+@@ -161,6 +305,17 @@
+ DiscInterface di;
+ 
+ } // namespace
++
++unsigned tos_qa_movie_media(unsigned player){
++ if(!tos_movie_disc||qa_inserted_index>1||!movie_mask||player<0x80000000u||player>0x81800000u-1120)return 0;
++ const unsigned f=read32(player);if(f<0x80000000u||f>0x81800000u-120)return 0;
++ const unsigned offset=read32(f+48),size=read32(f+52);
++ for(unsigned i=0;i<6;i++){const auto&m=movies[qa_inserted_index][i];if((movie_mask&(1u<<i))&&offset==m.begin&&size==m.size)
++  return (movie_epoch<<8)|(1u+qa_inserted_index*6u+i);}
++ return 0;
++}
++bool tos_qa_movie_disc1(){return tos_movie_disc && qa_inserted_index==0;}
++bool tos_movie_active() { return now_ns() < tos_movie_until.load(std::memory_order_relaxed); }
+ 
+ bool disc_read(std::uint64_t offset, void* destination, std::size_t size) {
+     if (!disc) return false;
+@@ -194,6 +349,13 @@
+     volume.reset();
+     try {
+         disc = starlet::disc::open_disc_image(path);
++        std::uint8_t movie_id[8] = {};
++        disc->read(0, movie_id, sizeof(movie_id));
++        tos_movie_disc=std::memcmp(movie_id,"GQSEAF",6)==0 && movie_id[6]<=1 && movie_id[7]==0;
++        if (tos_movie_disc) qa_inserted_index=movie_id[6];
++        movie_mask=tos_movie_disc?verified_movies(*disc,qa_inserted_index):0;
++        ++movie_epoch;movie_progress=MovieReadProgress{};
++        tos_movie_until.store(0,std::memory_order_relaxed);
+         std::uint8_t magic[4];
+         disc->read(0x18, magic, 4);
+         if (magic[0] == 0x5D && magic[1] == 0x1C && magic[2] == 0x9E && magic[3] == 0xA3) {
+@@ -203,6 +365,44 @@
+                 return false;
+             }
+         }
++        const char* trigger = std::getenv("GCRT_TOS_QA_LID_FILE");
++        const char* automatic = std::getenv("GCRT_TOS_NEXT_DISC");
++        if (trigger || automatic) {
++            if (volume) {
++                error = "Tales disc handoff QA requires a GameCube image";
++                return false;
++            }
++            auto valid = [](const std::array<std::uint8_t, 0x440>& b) {
++                constexpr std::uint8_t sdk_magic[] = {0xc2, 0x33, 0x9f, 0x3d};
++                return std::memcmp(b.data(), "GQSEAF", 6) == 0 &&
++                       b[6] <= 1 && b[7] == 0 &&
++                       std::memcmp(b.data() + 0x1c, sdk_magic, 4) == 0;
++            };
++            starlet::disc::GameVolume current(*disc);
++            const auto a = current.boot();
++            if (!valid(a)) {
++                error = "Tales disc handoff QA needs a USA rev. 0 Tales of Symphonia image";
++                return false;
++            }
++            qa_inserted_index = a[6];
++            const char* alternate = automatic ? automatic : std::getenv("GCRT_TOS_QA_NEXT_DISC");
++            if (alternate) {
++                auto other = starlet::disc::open_disc_image(alternate);
++                starlet::disc::GameVolume candidate(*other);
++                const auto b = candidate.boot();
++                if (!valid(b) || a[6] == b[6] || current.main_dol() != candidate.main_dol()) {
++                    error = "Tales disc handoff QA rejected the alternate disc";
++                    return false;
++                }
++                qa_alt_index = b[6];
++                qa_alt_movie_mask=verified_movies(*other,qa_alt_index);
++                qa_alt_disc = std::move(other);
++            }
++            // Without an alternate, exercise opening and reinserting the same
++            // disc as a negative test. Do not pretend a disc change succeeded.
++            if (trigger) qa_lid_trigger = trigger;
++            tos_auto_disc = automatic && !trigger;
++        }
+     } catch (const starlet::disc::DiscError& e) {
+         error = e.what();
+         return false;
+@@ -210,6 +410,18 @@
+     return true;
+ }
+ 
+-void di_init() { register_device(0x6000, 0x40, &di); }
++void di_init() {
++    register_device(0x6000, 0x40, &di);
++    if (!qa_lid_trigger.empty()) schedule_in(100000000, [] { di.qa_poll_lid(); });
++}
++
++// An entry hook leaves the original SDK call intact. Do not open the lid
++// unless it actually progresses to the drive's stop-motor command.
++extern "C" void hle_TosRequestDisc(gc_ctx* c, std::uint32_t) {
++    if (di.requested_alt_disc(c->r[4])) {
++        di.tos_wait_motor_stop = true;
++        schedule_in(5000000000ull, [] { di.tos_wait_motor_stop = false; });
++    }
++}
+ 
+ } // namespace gcrt
+--- a/backend/loader.cpp
++++ b/backend/loader.cpp
+@@ -27,6 +27,7 @@
+ #endif
+ 
+ extern "C" {
++void wrap_TosGeneralMatrix(gc_ctx*,gc_func);
+ 
+ uint64_t gcbe_io_read64(uint32_t ea) { return (uint64_t(gc_io_read32(ea)) << 32) | gc_io_read32(ea + 4); }
+ 
+@@ -99,7 +100,7 @@
+ // replaces the instruction with a branch to a stub that calls gcbe_io_access:
+ //   str x30, [sp, #-16]!; ldr x30, 1f; blr x30; ldr x30, [sp], #16; b next; .word access; 1: .quad gcbe_io_stub
+ constexpr std::size_t kStub = 32, kStubs = 8192;
+-struct Region { std::uint8_t* code; std::size_t size; std::uint8_t* stubs; std::size_t room, used; Region* next; };
++struct Region { std::uint8_t* code; std::size_t size; std::uint8_t* stubs; std::size_t room, used; std::uintptr_t huge_start; std::size_t huge_len, huge_size; Region* next; };
+ std::atomic<Region*> regions{nullptr};   // images are never unmapped
+ 
+ struct Access { bool load, vector; unsigned size, rt; std::uint8_t* at; std::uint32_t ea; };
+@@ -155,9 +156,20 @@
+ #else
+     const std::uintptr_t page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+     auto protect = [&](std::uint8_t* at, int protection) {
+-        return mprotect(reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(at) & ~(page - 1)), page, protection) == 0;
++        const auto addr = reinterpret_cast<std::uintptr_t>(at);
++        // Only full interior THP-advised code pages. The stubs are outside the
++        // advised range. The guest CPU alone executes this mapping; all code
++        // remains either RW or RX, as in the existing patch path.
++        const bool full = region->huge_size && addr >= region->huge_start &&
++                          addr - region->huge_start < region->huge_len;
++        const auto granularity = full ? region->huge_size : page;
++        return mprotect(reinterpret_cast<void*>(addr & ~(granularity - 1)), granularity, protection) == 0;
+     };
+-    if (!protect(stub, PROT_READ | PROT_WRITE) || !protect(pc, PROT_READ | PROT_WRITE)) return false;
++    if (!protect(stub, PROT_READ | PROT_WRITE)) return false;
++    if (!protect(pc, PROT_READ | PROT_WRITE)) {
++        protect(stub, PROT_READ | PROT_EXEC);
++        return false;
++    }
+     store();
+     protect(stub, PROT_READ | PROT_EXEC);
+     protect(pc, PROT_READ | PROT_EXEC);
+@@ -181,13 +193,17 @@
+ 
+ std::size_t stub_room(std::size_t code_size) { return std::min(kStubs, code_size / 4); }
+ 
+-void watch_accesses(std::uint8_t* code, std::size_t size, std::uint8_t* stubs) {
++void watch_accesses(std::uint8_t* code, std::size_t size, std::uint8_t* stubs, std::uintptr_t huge_start, std::size_t huge_len, std::size_t huge_size) {
+     gcrt::access_fault = on_fault;
+     gcrt::install_fault_handler();
+-    regions.store(new Region{code, size, stubs, stub_room(size), 0, regions.load(std::memory_order_relaxed)}, std::memory_order_release);
++    regions.store(new Region{code, size, stubs, stub_room(size), 0, huge_start, huge_len, huge_size, regions.load(std::memory_order_relaxed)}, std::memory_order_release);
+ }
+ 
+ const void* resolve(const std::string& name) {
++    if (name == "wrap_TosSnowMatrix") {
++        const char* env = std::getenv("TOS_GENERAL_MATRIX");
++        if (env && std::strcmp(env, "1") == 0) return reinterpret_cast<const void*>(&wrap_TosGeneralMatrix);
++    }
+     for (const auto& s : kRuntime)
+         if (name == s.name) return s.address;
+     // hle_ and wrap_ replacements live in the runtime or the port's own sources.
+@@ -300,10 +316,53 @@
+     std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+     const std::size_t code_pages = (h.code_size + page - 1) / page * page;
+     const std::size_t mapped = code_pages + stub_room(h.code_size) * kStub;
++    std::uintptr_t protected_huge_start = 0; std::size_t protected_huge_len = 0, protected_huge_size = 0;
+ #ifdef __APPLE__
+     void* mem = mmap(nullptr, mapped, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+ #else
+-    void* mem = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    void* mem = MAP_FAILED;
++#if defined(__linux__) && defined(MADV_HUGEPAGE)
++    // Optional and limited to complete, already-used executable pages. No
++    // hugetlb reservation, system sysctl, guest RAM or instruction change.
++    if (const char* flag = std::getenv("TOS_QA_EXEC_THP"); flag && std::strcmp(flag, "1") == 0) {
++        unsigned long huge_read = 0;
++        if (auto* f = std::fopen("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", "r")) {
++            if (std::fscanf(f, "%lu", &huge_read) != 1) huge_read = 0;
++            std::fclose(f);
++        }
++        const std::size_t huge = huge_read;
++        const std::size_t rounded = (mapped + page - 1) / page * page;
++        if (huge > page && huge <= 32u * 1024 * 1024 && (huge & (huge - 1)) == 0 &&
++            huge % page == 0 && code_pages >= huge && rounded <= SIZE_MAX - huge) {
++            void* raw = mmap(nullptr, rounded + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++            if (raw != MAP_FAILED) {
++                auto start = reinterpret_cast<std::uintptr_t>(raw);
++                // Align the end of code: its hottest recorded region lies near the tail.
++                auto aligned = start + ((huge - ((start + code_pages) & (huge - 1))) & (huge - 1));
++                auto front = aligned - start;
++                auto back = rounded + huge - front - rounded;
++                // Both trim lengths are aligned base pages and entirely inside raw.
++                if (front) munmap(raw, front);
++                if (back) munmap(reinterpret_cast<void*>(aligned + rounded), back);
++                mem = reinterpret_cast<void*>(aligned);
++                const std::size_t offset = (huge - (aligned & (huge - 1))) & (huge - 1);
++                const std::size_t advised = (code_pages - offset) / huge * huge;
++                auto* advice = static_cast<std::uint8_t*>(mem) + offset;
++                int rc = madvise(advice, advised, MADV_HUGEPAGE);
++                const char* keep = std::getenv("TOS_QA_KEEP_THP");
++                if (rc == 0 && keep && std::strcmp(keep, "1") == 0 && advised) {
++                    protected_huge_start = reinterpret_cast<std::uintptr_t>(advice);
++                    protected_huge_len = advised;
++                    protected_huge_size = huge;
++                    std::fprintf(stderr,"TOS exec THP: preserve full-page protection granularity\n");
++                }
++                std::fprintf(stderr, "TOS exec THP: base=%p length=%zu advised_offset=%zu advised=%zu advice_rc=%d\n", mem, rounded, offset, advised, rc);
++            }
++        }
++    }
++#endif
++    if (mem == MAP_FAILED)
++        mem = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+ #endif
+     if (mem == MAP_FAILED) {
+         fail(error, error_size, "cannot map memory for translated code");
+@@ -335,7 +394,7 @@
+     }
+     __builtin___clear_cache(reinterpret_cast<char*>(code), reinterpret_cast<char*>(code + h.code_size));
+ #endif
+-    watch_accesses(code, h.code_size, code + code_pages);
++    watch_accesses(code, h.code_size, code + code_pages, protected_huge_start, protected_huge_len, protected_huge_size);
+     auto* p = new gcbe_program;
+     p->code = code;
+     p->mapped = mapped;

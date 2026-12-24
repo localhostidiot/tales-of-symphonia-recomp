@@ -1,0 +1,354 @@
+--- a/src/gx/gles/direct.cpp
++++ b/src/gx/gles/direct.cpp
+@@ -285,6 +285,26 @@
+                    palette_hash == o.palette_hash && model == o.model;
+         }
+     };
++    static bool glyphs_enabled() {
++        static const bool enabled=[] {
++            const auto* value=std::getenv("TOS_QA_REUSE_SMALL_TEXTURES");
++            return value && std::atoi(value)!=0;
++        }();
++        return enabled;
++    }
++    static bool glyph_shape(const TextureDescriptor& d) {
++        return d.format == TextureFormat::ci4 && d.width == 24 && d.height == 24;
++    }
++    struct SmallImage {
++        std::uint64_t hash;
++        std::uint32_t image;
++        TexturePaletteFormat palette_format;
++        TextureCmprModel model;
++        GLuint name;
++        std::size_t decoded_bytes;
++        std::vector<std::uint8_t> source, palette;
++        std::size_t charge() const { return decoded_bytes + source.size() + palette.size(); }
++    };
+     struct Texture {
+         TextureKey key;
+         std::uint64_t key_hash = 0, content = 0, validated = 0, used = 0, segment = 0;
+@@ -296,7 +316,31 @@
+         bool volatile_data = false;
+         // Source bytes of a large texture that has changed, as last decoded; see update_rows.
+         std::vector<std::uint8_t> shadow;
++        // The content cache owns the GL object; this reference pins the active binding.
++        std::shared_ptr<SmallImage> small;
+     };
++    using SmallImages = std::list<std::shared_ptr<SmallImage>>;
++    SmallImages small_images; // least recently used at the front
++    std::unordered_multimap<std::uint64_t, SmallImages::iterator> small_index;
++    std::size_t small_image_bytes = 0;
++    void prune_small_images(std::size_t incoming = 0) {
++        constexpr std::size_t cache_bytes = 6 * 1024 * 1024;
++        if (small_image_bytes + incoming <= cache_bytes && stats.texture_bytes + incoming <= limits.texture_bytes)
++            return;
++        for (auto it = small_images.begin(); it != small_images.end() &&
++             (small_image_bytes + incoming > cache_bytes || stats.texture_bytes + incoming > limits.texture_bytes);) {
++            const auto& image = *it;
++            if (image.use_count() != 1) { ++it; continue; }
++            auto range = small_index.equal_range(image->hash);
++            for (auto idx = range.first; idx != range.second; ++idx) {
++                if (idx->second == it) { small_index.erase(idx); break; }
++            }
++            retire_texture(image->name);
++            small_image_bytes -= image->charge();
++            stats.texture_bytes -= image->decoded_bytes;
++            it = small_images.erase(it);
++        }
++    }
+     struct Run { StreamFormat format; std::uint32_t base = 0, vertices = 0; };
+     // Converted indexed geometry resident in its own GL buffers; only the FIFO
+     // bytes and source-span hashes stay on the CPU for validation.
+@@ -854,7 +898,7 @@
+         if (vectors != latch) { latch = vectors; ++latch_revision; }
+     }
+     struct { bool valid = false; std::uint64_t bp = 0, segment = 0, frame = 0; const Program* program = nullptr;
+-             std::array<GLuint, 8> textures{}, samplers{}; std::array<std::uint64_t, 8> palettes{}; } last_textures;
++             std::array<GLuint, 8> textures{}, samplers{}; std::array<std::uint64_t, 8> palettes{}; unsigned indexed_maps = 0; } last_textures;
+     // Palette contents a CI texture reads, as a generation; 0 for other formats.
+     static std::uint64_t palette_generation(const State& state, const TextureDescriptor& d) {
+         const auto bytes = palette_bytes(d.format);
+@@ -862,15 +906,22 @@
+         if (bytes && !state.palette_generation(d.palette_offset, bytes, generation)) return ~std::uint64_t{0};
+         return generation;
+     }
+-    bool same_palettes(const State& state, const Program& p) const {
++    static bool same_palette(const State& state, const TextureDescriptor& d, std::uint64_t expected) {
++        const auto current = palette_generation(state, d);
++        return current != ~std::uint64_t{0} && current == expected;
++    }
++    bool same_palettes(const State& state) const {
++        if (!last_textures.indexed_maps) return true;
+         const auto planned = state_view(last_state.index);
+-        for (unsigned map = 0; map < 8; ++map) if (p.plan->maps & (1u << map))
+-            if (palette_generation(state, planned.textures[map]) != last_textures.palettes[map]) return false;
++        for (unsigned remaining = last_textures.indexed_maps; remaining; remaining &= remaining - 1) {
++            const unsigned map = __builtin_ctz(remaining);
++            if (!same_palette(state, planned.textures[map], last_textures.palettes[map])) return false;
++        }
+         return true;
+     }
+     struct { bool valid = false; std::uint64_t segment = 0, frame = 0; const Program* program = nullptr;
+              std::uint32_t state = 0; std::array<GLuint, 8> textures{}, samplers{}; bool expanded = false;
+-             std::uint32_t options = 0; } batch;
++             std::uint32_t options = 0; std::array<std::uint64_t, 8> palettes{}; unsigned indexed_maps = 0; } batch;
+     std::uint32_t append_block(const void* data, std::size_t bytes, std::size_t declared) {
+         const auto offset = (uniforms.size() + uniform_alignment - 1) / uniform_alignment * uniform_alignment;
+         uniforms.resize(offset + bytes);
+@@ -1008,7 +1059,8 @@
+                 for (auto& op : pending) op();
+                 for (auto& op : retiring) op();
+                 for (const auto& p : programs) if (p->name) glDeleteProgram(p->name);
+-                for (const auto& t : textures) if (t->name) glDeleteTextures(1, &t->name);
++                for (const auto& t : textures) if (!t->small && t->name) glDeleteTextures(1, &t->name);
++                for (const auto& image : small_images) glDeleteTextures(1, &image->name);
+                 for (const auto& s : samplers) glDeleteSamplers(1, &s.second);
+                 for (const auto& c : copies) { glDeleteFramebuffers(1, &c.second.framebuffer); glDeleteTextures(1, &c.second.texture); }
+                 for (const auto& c : shadowed) { glDeleteFramebuffers(1, &c.framebuffer); glDeleteTextures(1, &c.texture); }
+@@ -1413,14 +1465,9 @@
+         samplers.emplace_back(key, name);
+         return name;
+     }
+-    void upload(Texture& entry, std::shared_ptr<const TextureSnapshot> image) {
+-        const auto& levels = image->levels();
+-        retire_texture(entry.name);
+-        stats.texture_bytes -= entry.bytes;
+-        entry.bytes = 0;
+-        for (const auto& level : levels) entry.bytes += level.rgba.size();
+-        entry.name = take(Kind::texture);
+-        pending.push_back([name = entry.name, image] {
++    GLuint upload_image(std::shared_ptr<const TextureSnapshot> image) {
++        const GLuint name = take(Kind::texture);
++        pending.push_back([name, image] {
+             sync_stats::Task timed("seg: texture upload");
+             const auto& levels = image->levels();
+             glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, name);
+@@ -1435,8 +1482,18 @@
+             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(levels.size() - 1));
+         });
++        ++stats.texture_uploads;
++        return name;
++    }
++    void upload(Texture& entry, std::shared_ptr<const TextureSnapshot> image) {
++        const auto& levels = image->levels();
++        if (entry.small) entry.small.reset();
++        else retire_texture(entry.name);
++        stats.texture_bytes -= entry.bytes;
++        entry.bytes = 0;
++        for (const auto& level : levels) entry.bytes += level.rgba.size();
++        entry.name = upload_image(image);
+         stats.texture_bytes += entry.bytes;
+-        ++stats.texture_uploads;
+         const auto& last = levels.back();
+         entry.source_bytes = last.source_offset + last.source_size;
+     }
+@@ -1451,6 +1508,7 @@
+             for (unsigned lod = 0; lod <= last; ++lod) { ++count; if (width == 1 && height == 1) break; width = std::max(1u, width / 2); height = std::max(1u, height / 2); }
+             key.levels = count;
+         } else key.levels = 1;
++        std::vector<std::uint8_t> small_palette;
+         if (const auto bytes = palette_bytes(d.format)) {
+             key.palette = d.bp_words[6];
+             // Unloaded 32-byte chunks hash as a marker; decoding rejects any that are referenced.
+@@ -1458,6 +1516,8 @@
+             for (std::size_t chunk = 0; chunk < bytes / 32; ++chunk)
+                 scratch[bytes + chunk] = state.read_palette(d.palette_offset + chunk * 32, scratch.data() + chunk * 32, 32);
+             key.palette_hash = hash_bytes(scratch.data(), scratch.size());
++            if (glyphs_enabled() && key.levels == 1 && glyph_shape(d))
++                small_palette.assign(scratch.begin(), scratch.end());
+         }
+         if (d.format == TextureFormat::cmpr) key.model = cmpr;
+         composing.clear();
+@@ -1468,7 +1528,11 @@
+         Texture* entry = nullptr;
+         const auto range = texture_index.equal_range(key_hash);
+         for (auto it = range.first; it != range.second; ++it) if (it->second->key == key) { entry = it->second; break; }
+-        auto content = [&](Texture& t) {
++        const std::size_t decoded_bytes = std::size_t(d.width) * d.height * 4;
++        // The game's changing font glyph tiles are 24x24 CI4. Reuse only
++        // these exact content-and-palette snapshots; do not touch other icons/textures.
++        const bool small = glyphs_enabled() && key.levels == 1 && glyph_shape(d);
++        auto source = [&](Texture& t) {
+             ByteView view = memory.view(d.address, t.source_bytes);
+             if (!view.data || view.size != t.source_bytes) {
+                 scratch.resize(t.source_bytes);
+@@ -1476,6 +1540,10 @@
+                 view = {scratch.data(), scratch.size()};
+                 t.pointer = nullptr;
+             } else t.pointer = view.data;
++            return view;
++        };
++        auto content = [&](Texture& t) {
++            const ByteView view = source(t);
+             stats.texture_hash_bytes += view.size;
+             return hash_bytes(view.data, view.size);
+         };
+@@ -1526,6 +1594,78 @@
+             return true;
+         };
+         auto decode = [&](Texture& t) {
++            if (small) {
++                if (!t.source_bytes) t.source_bytes = texture_source_bytes(d, key.levels);
++                if (t.source_bytes && t.source_bytes <= 4096) {
++                    const auto view = source(t);
++                    stats.texture_hash_bytes += view.size;
++                    const auto hash = hash_bytes(view.data, view.size);
++                    const auto lookup = [&](std::uint64_t content_hash) {
++                        const std::uint64_t signature[] = {key.image, std::uint64_t(d.palette_format),
++                                                          std::uint64_t(key.model), key.palette_hash, content_hash};
++                        return hash_bytes(reinterpret_cast<const std::uint8_t*>(signature), sizeof signature);
++                    };
++                    const auto sig = lookup(hash);
++                    const auto range = small_index.equal_range(sig);
++                    auto bind = [&](const std::shared_ptr<SmallImage>& image, std::uint64_t content_hash) {
++                        if (!t.small && t.name) {
++                            retire_texture(t.name);
++                            stats.texture_bytes -= t.bytes;
++                            t.bytes = 0;
++                        }
++                        t.small = image; t.name = image->name; t.content = content_hash;
++                    };
++                    for (auto it = range.first; it != range.second; ++it) {
++                        auto slot = it->second;
++                        const auto& v = **slot;
++                        if (v.image != key.image || v.model != key.model || v.palette_format != d.palette_format ||
++                            v.palette != small_palette || v.source.size() != view.size ||
++                            std::memcmp(v.source.data(), view.data, view.size) != 0) continue;
++                        bind(*slot, hash);
++                        small_images.splice(small_images.end(), small_images, slot);
++                        if (std::getenv("TOS_QA_GLYPH_STATS")) {
++                            static unsigned hits=0;
++                            if (++hits==1 || hits%1024==0)
++                                std::fprintf(stderr,"TOS glyph cache: %u exact content/palette hits\n",hits);
++                        }
++                        return;
++                    }
++                    const auto charge = view.size + decoded_bytes + small_palette.size();
++                    prune_small_images(charge);
++                    if (small_image_bytes + charge <= 6 * 1024 * 1024) {
++                        std::vector<std::uint8_t> raw(view.data, view.data + view.size);
++                        // Decode the exact snapshot retained by the cache, never a second
++                        // read of scratch RAM that the guest could already have reused.
++                        struct ExactSource final : MemoryReader {
++                            std::uint32_t address;
++                            const std::vector<std::uint8_t>& bytes;
++                            ExactSource(std::uint32_t a, const std::vector<std::uint8_t>& b) : address(a), bytes(b) {}
++                            ByteView view(std::uint32_t a, std::size_t n) override {
++                                if (a < address || a - address > bytes.size() || n > bytes.size() - (a - address))
++                                    return {};
++                                return {bytes.data() + (a - address), n};
++                            }
++                            bool copy(std::uint32_t a, std::uint8_t* dest, std::size_t n) override {
++                                const auto v = view(a, n);
++                                if (!v.data) return false;
++                                std::memcpy(dest, v.data, n);
++                                return true;
++                            }
++                        } snap(d.address, raw);
++                        const auto captured = capture_texture(state, static_cast<std::uint8_t>(map), snap, cmpr, {}, nullptr);
++                        if (!captured) throw std::runtime_error(captured.message);
++                        const auto raw_hash = hash_bytes(raw.data(), raw.size());
++                        auto image = std::make_shared<SmallImage>(SmallImage{lookup(raw_hash), key.image, d.palette_format,
++                            key.model, upload_image(captured.snapshot), decoded_bytes, std::move(raw), small_palette});
++                        small_images.push_back(image);
++                        small_index.emplace(image->hash, std::prev(small_images.end()));
++                        small_image_bytes += image->charge();
++                        stats.texture_bytes += decoded_bytes;
++                        bind(image, raw_hash);
++                        return;
++                    }
++                }
++            }
+             const auto captured = capture_texture(state, static_cast<std::uint8_t>(map), memory, cmpr, {}, nullptr);
+             if (!captured) throw std::runtime_error(captured.message);
+             upload(t, captured.snapshot);
+@@ -2217,6 +2357,7 @@
+         publish();
+     }
+     void evict_textures() {
++        if (!small_images.empty()) prune_small_images();
+         while (textures.size() > limits.textures || stats.texture_bytes > limits.texture_bytes) {
+             const bool in_use_fits = textures.size() <= limits.textures && stats.texture_bytes <= limits.texture_bytes_in_use;
+             if (in_use_fits && textures_in_use == frame) return;
+@@ -2227,9 +2368,10 @@
+             if ((*oldest)->validated + 1 >= frame && in_use_fits) { textures_in_use = frame; return; }
+             const auto range = texture_index.equal_range((*oldest)->key_hash);
+             for (auto it = range.first; it != range.second; ++it) if (it->second == oldest->get()) { texture_index.erase(it); break; }
+-            retire_texture((*oldest)->name);
++            if (!(*oldest)->small) retire_texture((*oldest)->name);
+             stats.texture_bytes -= (*oldest)->bytes;
+             textures.erase(oldest);
++            if (!small_images.empty()) prune_small_images();
+             textures_changed();
+         }
+     }
+@@ -3011,16 +3153,35 @@
+             if (status.error == DrawError::guard_band && misses_scissor(state, draw, memory)) { ++stats.culled_draws; return true; }
+             throw std::runtime_error(status.message);
+         }
+-        if (!(batch.valid && batch.program == p && batch.segment == segment && batch.frame == frame &&
+-              batch.state == planned_index && batch.expanded == expanded && !limits.verify_textures)) {
++        const auto planned = state_view(planned_index);
++        bool bindings_current = batch.valid && batch.program == p && batch.segment == segment &&
++                                batch.frame == frame && batch.state == planned_index &&
++                                batch.expanded == expanded && !limits.verify_textures;
++        // A TLUT upload can change the colors at the same texture/palette addresses without
++        // changing the draw's register-derived plan. Validate palette contents before reusing bindings.
++        if (bindings_current) {
++            for (unsigned remaining = batch.indexed_maps; remaining; remaining &= remaining - 1) {
++                const unsigned map = __builtin_ctz(remaining);
++                if (!same_palette(state, planned.textures[map], batch.palettes[map])) {
++                    bindings_current = false;
++                    break;
++                }
++            }
++        }
++        if (!bindings_current) {
+             std::array<GLuint, 8> names{}, samplers_used{};
+-            const auto planned = state_view(planned_index);
++            std::array<std::uint64_t, 8> palettes{};
++            unsigned indexed_maps = 0;
+             for (unsigned map = 0; map < 8; ++map) if (p->plan->maps & (1u << map)) {
+                 names[map] = texture(state, map, planned.textures[map], memory, cmpr);
+                 samplers_used[map] = sampler(planned.textures[map].sampler);
++                if (palette_bytes(planned.textures[map].format)) {
++                    indexed_maps |= 1u << map;
++                    palettes[map] = palette_generation(state, planned.textures[map]);
++                }
+             }
+             batch = {true, segment, frame, p, planned_index, names, samplers_used, expanded,
+-                     batched_zero_alpha_exact(*p->plan, planned.raster_state) ? batched_zero_alpha : 0u};
++                     batched_zero_alpha_exact(*p->plan, planned.raster_state) ? batched_zero_alpha : 0u, palettes, indexed_maps};
+         }
+         // Batched programs read no position or normal matrix, and only the material lanes of
+         // channels with a register material: blocks that differ elsewhere are shared.
+@@ -3201,12 +3362,15 @@
+         }
+         const auto planned = state_view(last_state.index);
+         if (limits.verify_textures || !(last_textures.valid && last_textures.bp == state.bp_revision() &&
+-              last_textures.segment == segment && last_textures.frame == frame && last_textures.program == &p)) {
+-            last_textures.textures.fill(0); last_textures.samplers.fill(0);
++              last_textures.segment == segment && last_textures.frame == frame && last_textures.program == &p && same_palettes(state))) {
++            last_textures.textures.fill(0); last_textures.samplers.fill(0); last_textures.indexed_maps = 0;
+             for (unsigned map = 0; map < 8; ++map) if (p.plan->maps & (1u << map)) {
+                 last_textures.textures[map] = texture(state, map, planned.textures[map], memory, cmpr);
+                 last_textures.samplers[map] = sampler(planned.textures[map].sampler);
+-                last_textures.palettes[map] = palette_generation(state, planned.textures[map]);
++                if (palette_bytes(planned.textures[map].format)) {
++                    last_textures.indexed_maps |= 1u << map;
++                    last_textures.palettes[map] = palette_generation(state, planned.textures[map]);
++                }
+             }
+             last_textures.valid = true; last_textures.bp = state.bp_revision(); last_textures.segment = segment;
+             last_textures.frame = frame; last_textures.program = &p;
+--- a/src/dsp/microcode.cpp
++++ b/src/dsp/microcode.cpp
+@@ -46,6 +46,7 @@
+     case kPikmin2Hash:
+     case kTwilightPrincessHash:
+     case kGalaxyHash: return create_jasystem_later(host, hash, options);
++    case 0x249ff028u: // verified US Tales of Symphonia GameCube AX (frozen port)
+     case kAxHash:
+     case kAxEarlyHash: return create_ax(host, hash, options);
+     case kAxWiiHash: return create_ax_wii(host, options);

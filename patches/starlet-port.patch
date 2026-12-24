@@ -1,0 +1,914 @@
+diff --git a/include/starlet/dsp/microcode.hpp b/include/starlet/dsp/microcode.hpp
+index e5409bb..2eb2c6d 100644
+--- a/include/starlet/dsp/microcode.hpp
++++ b/include/starlet/dsp/microcode.hpp
+@@ -70,6 +70,8 @@ struct Options {
+     // Read every word the microcode's DMA reads, also of voice blocks it then ignores, for a
+     // recorder or a checkpoint that observes them.
+     bool full_reads = false;
++    // Optional GameCube AX worker for hardware QA; default unchanged.
++    bool experimental_gc_ax_worker = false;
+ };
+ 
+ class Microcode {
+@@ -82,6 +84,8 @@ public:
+     virtual void mail(std::uint32_t) = 0;
+     // The CPU's interrupt to the DSP (control register bit 1).
+     virtual void cpu_interrupt() {}
++    // Wait for an in-flight render before host DMA touches its backing storage.
++    virtual void finish_pending() {}
+ };
+ 
+ // FNV-1a over the IRAM image as the boot ROM uploads it.
+diff --git a/include/starlet/gx/gles/direct.hpp b/include/starlet/gx/gles/direct.hpp
+index 8d30d0e..d73e4c4 100644
+--- a/include/starlet/gx/gles/direct.hpp
++++ b/include/starlet/gx/gles/direct.hpp
+@@ -33,6 +33,7 @@ struct GlesDirectLimits {
+     unsigned geometry_min_vertices = 8;
+     // Hash texture sources on every use instead of once per frame.
+     bool verify_textures = false;
++    bool reuse_small_textures = false;
+     DirectShading shading = DirectShading::exact;
+     // EFB pixels per draw-sync snapshot sample along each axis (1, 2 or 4); 0 keeps
+     // quarter resolution under fast shading and full resolution otherwise.
+@@ -160,6 +161,7 @@ struct GlesDirectStats {
+     std::uint64_t texture_uploads = 0, texture_validations = 0, texture_hash_bytes = 0, texture_mutations = 0;
+     // Mutated textures updated in place from their changed rows, and those rows' texels.
+     std::uint64_t texture_row_updates = 0, texture_row_texels = 0;
++    std::uint64_t qa_texture_evictions = 0, qa_texture_new_paletted = 0, small_texture_hits = 0;
+     std::size_t texture_bytes = 0, textures = 0, programs = 0;
+     // Time the GL thread spent compiling, linking or loading programs.
+     std::uint64_t program_link_us = 0;
+@@ -244,6 +246,7 @@ public:
+     // words, unless empty, adds it to programs.list so that the next run builds it before its first use.
+     unsigned link_internal(const std::vector<std::uint32_t>& words, const std::string& vertex, const std::string& fragment);
+     void flush();
++    void set_render_divisor(int divisor);
+     // As flush(), but the draws recorded since the last flush are not rendered. Their textures,
+     // programs and geometry still reach the GL side, so later draws find the caches as recorded.
+     void discard_draws();
+diff --git a/include/starlet/gx/gles/renderer.hpp b/include/starlet/gx/gles/renderer.hpp
+index eac7691..fe61d26 100644
+--- a/include/starlet/gx/gles/renderer.hpp
++++ b/include/starlet/gx/gles/renderer.hpp
+@@ -136,6 +136,9 @@ public:
+     // the GL thread queues a second frame before the first completes, a frame more of latency.
+     // Peeks, readbacks and materialized copies still wait for all work before them.
+     void set_frames_in_flight(unsigned frames);
++    // Owner thread, between frames: preserve current EFB colour/depth but change
++    // the internal pixel density. False if readbacks/passes prevent the change.
++    bool set_render_divisor(int divisor);
+     void release_snapshots() override;
+     void present(int drawable_width, int drawable_height);
+     void copy_display(const DisplayCopy&, std::uint8_t*, std::size_t) override;
+diff --git a/src/dsp/ax.cpp b/src/dsp/ax.cpp
+index c7ece1f..9e52fbb 100644
+--- a/src/dsp/ax.cpp
++++ b/src/dsp/ax.cpp
+@@ -23,9 +23,21 @@
+ // moves up), a two-tap linear resampler, a single mixing routine per voice picked by the
+ // whole mixer control, and its scratch area four words lower.
+ #include "accelerator.hpp"
++#include "ax_mix_arm.hpp"
+ #include "jaudio.hpp"
++#include "render_wait.hpp"
++#include "starlet/os/thread_name.hpp"
+ #include "starlet/dsp/coef_rom.hpp"
+ 
++#include <algorithm>
++#include <atomic>
++#include <condition_variable>
++#include <mutex>
++#include <thread>
++#if defined(__linux__)
++#include <pthread.h>
++#include <sched.h>
++#endif
+ #include <cstdarg>
+ #include <cstddef>
+ #include <cstdint>
+@@ -130,12 +142,30 @@ template <bool Early>
+ class Ax final : public Microcode {
+ public:
+     Ax(Host& host, const Options& options)
+-        : host_(host), verbosity_(options.verbosity), skip_voices_(options.skip_voices), coef_(coef_rom()) {
++        : host_(host), verbosity_(options.verbosity), skip_voices_(options.skip_voices), async_(options.experimental_gc_ax_worker), coef_(coef_rom()) {
+         accel_.memory.bytes = host.aram();
+     }
++    ~Ax() override {
++        finish_pending();
++        if (!worker_.joinable()) return;
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            stop_ = true;
++        }
++        wake_.notify_one();
++        worker_.join();
++    }
+     const char* name() const override { return v_.name; }
+ 
++    void finish_pending() override {
++        const auto done = [this] { return !busy_.load(std::memory_order_acquire); };
++        if (!async_ || done() || spin(done)) return;
++        std::unique_lock<std::mutex> lock(mutex_);
++        idle_.wait(lock, done);
++    }
++
+     void start() override {
++        finish_pending();
+         std::memset(dram_, 0, sizeof dram_);
+         accel_ = Accelerator<AramMemory>{};
+         accel_.memory.bytes = host_.aram();
+@@ -145,6 +175,7 @@ public:
+     }
+ 
+     void mail(u32 value) override {
++        finish_pending();
+         switch (wait_) {
+         case Wait::list_length:
+             if ((value >> 16) != 0xBABE) {
+@@ -157,7 +188,8 @@ public:
+         case Wait::list_address:
+             wait_ = Wait::list_length;
+             dma_in(kList, value & 0x7FFFFFFFu, list_bytes_, DmaData::samples);
+-            run_list(kList);
++            if (async_) start_render();
++            else run_list(kList);
+             return;
+         case Wait::resume:
+             switch (value & 0xFFFF) {
+@@ -175,6 +207,36 @@ public:
+ private:
+     enum class Wait { list_length, list_address, resume, stalled };
+ 
++    void start_render() {
++        if (!worker_.joinable()) worker_ = std::thread([this] { render_loop(); });
++        {
++            std::lock_guard<std::mutex> lock(mutex_);
++            busy_.store(true, std::memory_order_release);
++        }
++        wake_.notify_one();
++    }
++
++    void render_loop() {
++        os::name_thread("dsp-gc-ax");
++#if defined(__linux__)
++        sched_param param{};
++        pthread_setschedparam(pthread_self(), SCHED_BATCH, &param);
++#endif
++        for (;;) {
++            {
++                std::unique_lock<std::mutex> lock(mutex_);
++                wake_.wait(lock, [this] { return stop_ || busy_.load(std::memory_order_acquire); });
++                if (stop_) return;
++            }
++            run_list(kList);
++            {
++                std::lock_guard<std::mutex> lock(mutex_);
++                busy_.store(false, std::memory_order_release);
++            }
++            idle_.notify_all();
++        }
++    }
++
+ #if defined(__GNUC__)
+     __attribute__((format(printf, 2, 3)))
+ #endif
+@@ -738,6 +800,13 @@ private:
+     void volume() {
+         const u16 vol = dram_[kPbVolume], delta = dram_[kPbVolume + 1];
+         const u16 at = dram_[kInMono];
++#if defined(__aarch64__)
++        if (at <= kDramWords - 32 && (at + 32 <= kScratch || kScratch + 32 <= at)) {
++            ax_detail::volume_arm(dram_ + at, dram_ + kScratch, vol, delta);
++            dram_[kPbVolume] = static_cast<u16>(vol + 32 * delta);
++            return;
++        }
++#endif
+         for (int i = 0; i < 32; ++i) {
+             const u16 ramp = static_cast<u16>(vol + i * delta);
+             dram_[kScratch + i] = ramp;
+@@ -773,16 +842,28 @@ private:
+             dram_[volume_field] = static_cast<u16>(vol + 32 * delta);
+         }
+         const u16 in = dram_[input_field], bus = dram_[bus_field];
+-        s64 prod = 0;
++#if defined(__aarch64__)
++        // Keep the scalar order for unusual DSP addresses, especially overlapping buses,
++        // sample reads and ramp scratch, where subsequent reads see intervening writes.
++        if (bus <= kDramWords - 64 && in <= kDramWords - 32 &&
++            (bus + 64 <= in || in + 32 <= bus) &&
++            (!ramp || bus + 64 <= kScratch || kScratch + 32 <= bus)) {
++            return ramp ? ax_detail::mix_arm<true>(dram_ + bus, dram_ + in, dram_ + kScratch, vol)
++                        : ax_detail::mix_arm<false>(dram_ + bus, dram_ + in, nullptr, vol);
++        }
++#endif
++        s32 middle = 0;
+         for (int i = 0; i < 32; ++i) {
+-            const s64 v = ramp ? dram_[kScratch + i] : vol;
+-            prod = static_cast<s64>(static_cast<s16>(rd(in + i))) * v * 2;
+-            const s64 b = hilo(rd(bus + i * 2), rd(bus + i * 2 + 1));
+-            const s64 r = wrap40(wrap40(b << 16) + prod) >> 16;
++            const s32 v = ramp ? dram_[kScratch + i] : vol;
++            // The doubled product only contributes its high word to the bus. Reduce the
++            // 40-bit wrap to a 24-bit wrap after shifting both terms down by 16.
++            middle = (static_cast<s32>(static_cast<s16>(rd(in + i))) * v) >> 15;
++            const auto b = static_cast<u32>(hilo(rd(bus + i * 2), rd(bus + i * 2 + 1)));
++            const s32 r = static_cast<s32>((b + static_cast<u32>(middle)) << 8) >> 8;
+             wr(bus + i * 2, static_cast<u16>(r >> 16));
+             wr(bus + i * 2 + 1, static_cast<u16>(r));
+         }
+-        return mid40(prod);
++        return static_cast<u16>(std::clamp(middle, s32(-32768), s32(32767)));
+     }
+ 
+     void mix_pair(bool left, bool right, bool ramp, u16 in_l, u16 in_r, u16 vol_l, u16 bus_l, u16 dpop_l,
+@@ -861,6 +942,12 @@ private:
+     Host& host_;
+     const int verbosity_;
+     const bool skip_voices_;
++    const bool async_;
++    std::mutex mutex_;
++    std::condition_variable wake_, idle_;
++    std::thread worker_;
++    std::atomic<bool> busy_{false};
++    bool stop_ = false;
+     const s16* coef_;
+     u16 dram_[kDramWords] = {};
+     Accelerator<AramMemory> accel_;
+diff --git a/src/dsp/microcode.cpp b/src/dsp/microcode.cpp
+index 895211d..98057a7 100644
+--- a/src/dsp/microcode.cpp
++++ b/src/dsp/microcode.cpp
+@@ -46,6 +46,8 @@ std::unique_ptr<Microcode> create_microcode(std::uint32_t hash, Host& host, cons
+     case kPikmin2Hash:
+     case kTwilightPrincessHash:
+     case kGalaxyHash: return create_jasystem_later(host, hash, options);
++    // Tales of Symphonia US; Dolphin AX tag 0xe2136399.
++    case 0x249ff028u:
+     case kAxHash:
+     case kAxEarlyHash: return create_ax(host, hash, options);
+     case kAxWiiHash: return create_ax_wii(host, options);
+diff --git a/src/gx/gles/direct.cpp b/src/gx/gles/direct.cpp
+index d49461e..9023711 100644
+--- a/src/gx/gles/direct.cpp
++++ b/src/gx/gles/direct.cpp
+@@ -285,6 +285,16 @@ struct GlesDirect::Impl {
+                    palette_hash == o.palette_hash && model == o.model;
+         }
+     };
++    struct SmallImage {
++        std::uint64_t hash;
++        std::uint32_t image;
++        TexturePaletteFormat palette_format;
++        TextureCmprModel model;
++        GLuint name;
++        std::size_t decoded_bytes;
++        std::vector<std::uint8_t> source, palette;
++        std::size_t charge() const { return decoded_bytes + source.size() + palette.size(); }
++    };
+     struct Texture {
+         TextureKey key;
+         std::uint64_t key_hash = 0, content = 0, validated = 0, used = 0, segment = 0;
+@@ -296,7 +306,31 @@ struct GlesDirect::Impl {
+         bool volatile_data = false;
+         // Source bytes of a large texture that has changed, as last decoded; see update_rows.
+         std::vector<std::uint8_t> shadow;
++        // The content cache owns the GL object; this reference pins the active binding.
++        std::shared_ptr<SmallImage> small;
+     };
++    using SmallImages = std::list<std::shared_ptr<SmallImage>>;
++    SmallImages small_images; // least recently used at the front
++    std::unordered_multimap<std::uint64_t, SmallImages::iterator> small_index;
++    std::size_t small_image_bytes = 0;
++    void prune_small_images(std::size_t incoming = 0) {
++        constexpr std::size_t cache_bytes = 6 * 1024 * 1024;
++        if (small_image_bytes + incoming <= cache_bytes && stats.texture_bytes + incoming <= limits.texture_bytes)
++            return;
++        for (auto it = small_images.begin(); it != small_images.end() &&
++             (small_image_bytes + incoming > cache_bytes || stats.texture_bytes + incoming > limits.texture_bytes);) {
++            const auto& image = *it;
++            if (image.use_count() != 1) { ++it; continue; }
++            auto range = small_index.equal_range(image->hash);
++            for (auto idx = range.first; idx != range.second; ++idx) {
++                if (idx->second == it) { small_index.erase(idx); break; }
++            }
++            retire_texture(image->name);
++            small_image_bytes -= image->charge();
++            stats.texture_bytes -= image->decoded_bytes;
++            it = small_images.erase(it);
++        }
++    }
+     struct Run { StreamFormat format; std::uint32_t base = 0, vertices = 0; };
+     // Converted indexed geometry resident in its own GL buffers; only the FIFO
+     // bytes and source-span hashes stay on the CPU for validation.
+@@ -864,7 +898,7 @@ struct GlesDirect::Impl {
+     }
+     struct { bool valid = false; std::uint64_t segment = 0, frame = 0; const Program* program = nullptr;
+              std::uint32_t state = 0; std::array<GLuint, 8> textures{}, samplers{}; bool expanded = false;
+-             std::uint32_t options = 0; } batch;
++             std::uint32_t options = 0; std::array<std::uint64_t, 8> palettes{}; } batch;
+     std::uint32_t append_block(const void* data, std::size_t bytes, std::size_t declared) {
+         const auto offset = (uniforms.size() + uniform_alignment - 1) / uniform_alignment * uniform_alignment;
+         uniforms.resize(offset + bytes);
+@@ -1002,7 +1036,8 @@ struct GlesDirect::Impl {
+                 for (auto& op : pending) op();
+                 for (auto& op : retiring) op();
+                 for (const auto& p : programs) if (p->name) glDeleteProgram(p->name);
+-                for (const auto& t : textures) if (t->name) glDeleteTextures(1, &t->name);
++                for (const auto& t : textures) if (!t->small && t->name) glDeleteTextures(1, &t->name);
++                for (const auto& image : small_images) glDeleteTextures(1, &image->name);
+                 for (const auto& s : samplers) glDeleteSamplers(1, &s.second);
+                 for (const auto& c : copies) { glDeleteFramebuffers(1, &c.second.framebuffer); glDeleteTextures(1, &c.second.texture); }
+                 for (const auto& c : shadowed) { glDeleteFramebuffers(1, &c.framebuffer); glDeleteTextures(1, &c.texture); }
+@@ -1407,14 +1442,9 @@ struct GlesDirect::Impl {
+         samplers.emplace_back(key, name);
+         return name;
+     }
+-    void upload(Texture& entry, std::shared_ptr<const TextureSnapshot> image) {
+-        const auto& levels = image->levels();
+-        retire_texture(entry.name);
+-        stats.texture_bytes -= entry.bytes;
+-        entry.bytes = 0;
+-        for (const auto& level : levels) entry.bytes += level.rgba.size();
+-        entry.name = take(Kind::texture);
+-        pending.push_back([name = entry.name, image] {
++    GLuint upload_image(std::shared_ptr<const TextureSnapshot> image) {
++        const GLuint name = take(Kind::texture);
++        pending.push_back([name, image] {
+             sync_stats::Task timed("seg: texture upload");
+             const auto& levels = image->levels();
+             glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, name);
+@@ -1429,8 +1459,18 @@ struct GlesDirect::Impl {
+             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(levels.size() - 1));
+         });
+-        stats.texture_bytes += entry.bytes;
+         ++stats.texture_uploads;
++        return name;
++    }
++    void upload(Texture& entry, std::shared_ptr<const TextureSnapshot> image) {
++        const auto& levels = image->levels();
++        if (entry.small) entry.small.reset();
++        else retire_texture(entry.name);
++        stats.texture_bytes -= entry.bytes;
++        entry.bytes = 0;
++        for (const auto& level : levels) entry.bytes += level.rgba.size();
++        entry.name = upload_image(image);
++        stats.texture_bytes += entry.bytes;
+         const auto& last = levels.back();
+         entry.source_bytes = last.source_offset + last.source_size;
+     }
+@@ -1445,6 +1485,7 @@ struct GlesDirect::Impl {
+             for (unsigned lod = 0; lod <= last; ++lod) { ++count; if (width == 1 && height == 1) break; width = std::max(1u, width / 2); height = std::max(1u, height / 2); }
+             key.levels = count;
+         } else key.levels = 1;
++        std::vector<std::uint8_t> small_palette;
+         if (const auto bytes = palette_bytes(d.format)) {
+             key.palette = d.bp_words[6];
+             // Unloaded 32-byte chunks hash as a marker; decoding rejects any that are referenced.
+@@ -1452,6 +1493,8 @@ struct GlesDirect::Impl {
+             for (std::size_t chunk = 0; chunk < bytes / 32; ++chunk)
+                 scratch[bytes + chunk] = state.read_palette(d.palette_offset + chunk * 32, scratch.data() + chunk * 32, 32);
+             key.palette_hash = hash_bytes(scratch.data(), scratch.size());
++            if (limits.reuse_small_textures && (d.format == TextureFormat::ci4 || d.format == TextureFormat::ci8))
++                small_palette.assign(scratch.begin(), scratch.end());
+         }
+         if (d.format == TextureFormat::cmpr) key.model = cmpr;
+         composing.clear();
+@@ -1462,7 +1505,10 @@ struct GlesDirect::Impl {
+         Texture* entry = nullptr;
+         const auto range = texture_index.equal_range(key_hash);
+         for (auto it = range.first; it != range.second; ++it) if (it->second->key == key) { entry = it->second; break; }
+-        auto content = [&](Texture& t) {
++        const std::size_t decoded_bytes = std::size_t(d.width) * d.height * 4;
++        const bool small = limits.reuse_small_textures && key.levels == 1 && decoded_bytes <= 16384 &&
++                           (!palette_bytes(d.format) || d.format == TextureFormat::ci4 || d.format == TextureFormat::ci8);
++        auto source = [&](Texture& t) {
+             ByteView view = memory.view(d.address, t.source_bytes);
+             if (!view.data || view.size != t.source_bytes) {
+                 scratch.resize(t.source_bytes);
+@@ -1470,6 +1516,10 @@ struct GlesDirect::Impl {
+                 view = {scratch.data(), scratch.size()};
+                 t.pointer = nullptr;
+             } else t.pointer = view.data;
++            return view;
++        };
++        auto content = [&](Texture& t) {
++            const ByteView view = source(t);
+             stats.texture_hash_bytes += view.size;
+             return hash_bytes(view.data, view.size);
+         };
+@@ -1520,6 +1570,74 @@ struct GlesDirect::Impl {
+             return true;
+         };
+         auto decode = [&](Texture& t) {
++            if (small) {
++                if (!t.source_bytes) t.source_bytes = texture_source_bytes(d, key.levels);
++                if (t.source_bytes && t.source_bytes <= 4096) {
++                    const auto view = source(t);
++                    stats.texture_hash_bytes += view.size;
++                    const auto hash = hash_bytes(view.data, view.size);
++                    const auto lookup = [&](std::uint64_t content_hash) {
++                        const std::uint64_t signature[] = {key.image, std::uint64_t(d.palette_format),
++                                                          std::uint64_t(key.model), key.palette_hash, content_hash};
++                        return hash_bytes(reinterpret_cast<const std::uint8_t*>(signature), sizeof signature);
++                    };
++                    const auto sig = lookup(hash);
++                    const auto range = small_index.equal_range(sig);
++                    auto bind = [&](const std::shared_ptr<SmallImage>& image, std::uint64_t content_hash) {
++                        if (!t.small && t.name) {
++                            retire_texture(t.name);
++                            stats.texture_bytes -= t.bytes;
++                            t.bytes = 0;
++                        }
++                        t.small = image; t.name = image->name; t.content = content_hash;
++                    };
++                    for (auto it = range.first; it != range.second; ++it) {
++                        auto slot = it->second;
++                        const auto& v = **slot;
++                        if (v.image != key.image || v.model != key.model || v.palette_format != d.palette_format ||
++                            v.palette != small_palette || v.source.size() != view.size ||
++                            std::memcmp(v.source.data(), view.data, view.size) != 0) continue;
++                        bind(*slot, hash);
++                        small_images.splice(small_images.end(), small_images, slot);
++                        ++stats.small_texture_hits;
++                        return;
++                    }
++                    const auto charge = view.size + decoded_bytes + small_palette.size();
++                    prune_small_images(charge);
++                    if (small_image_bytes + charge <= 6 * 1024 * 1024) {
++                        std::vector<std::uint8_t> raw(view.data, view.data + view.size);
++                        // Decode the exact snapshot retained by the cache, never a second
++                        // read of scratch RAM that the guest could already have reused.
++                        struct ExactSource final : MemoryReader {
++                            std::uint32_t address;
++                            const std::vector<std::uint8_t>& bytes;
++                            ExactSource(std::uint32_t a, const std::vector<std::uint8_t>& b) : address(a), bytes(b) {}
++                            ByteView view(std::uint32_t a, std::size_t n) override {
++                                if (a < address || a - address > bytes.size() || n > bytes.size() - (a - address))
++                                    return {};
++                                return {bytes.data() + (a - address), n};
++                            }
++                            bool copy(std::uint32_t a, std::uint8_t* dest, std::size_t n) override {
++                                const auto v = view(a, n);
++                                if (!v.data) return false;
++                                std::memcpy(dest, v.data, n);
++                                return true;
++                            }
++                        } snap(d.address, raw);
++                        const auto captured = capture_texture(state, static_cast<std::uint8_t>(map), snap, cmpr, {}, nullptr);
++                        if (!captured) throw std::runtime_error(captured.message);
++                        const auto raw_hash = hash_bytes(raw.data(), raw.size());
++                        auto image = std::make_shared<SmallImage>(SmallImage{lookup(raw_hash), key.image, d.palette_format,
++                            key.model, upload_image(captured.snapshot), decoded_bytes, std::move(raw), small_palette});
++                        small_images.push_back(image);
++                        small_index.emplace(image->hash, std::prev(small_images.end()));
++                        small_image_bytes += image->charge();
++                        stats.texture_bytes += decoded_bytes;
++                        bind(image, raw_hash);
++                        return;
++                    }
++                }
++            }
+             const auto captured = capture_texture(state, static_cast<std::uint8_t>(map), memory, cmpr, {}, nullptr);
+             if (!captured) throw std::runtime_error(captured.message);
+             upload(t, captured.snapshot);
+@@ -1535,6 +1653,14 @@ struct GlesDirect::Impl {
+                     const auto hash = content(*entry);
+                     if (hash != entry->content) {
+                         ++stats.texture_mutations;
++                        if (limits.reuse_small_textures && std::getenv("TOS_QA_TEXTURE_LOG_TEST_KEYS")) {
++                            static std::set<std::uint64_t> sampled;
++                            static std::uint64_t interval = 0;
++                            if (interval != frame / 240) { interval = frame / 240; sampled.clear(); }
++                            if (sampled.size() < 28 && sampled.insert(entry->key_hash).second)
++                                std::fprintf(stderr, "texture key QA: fmt %u %ux%u levels %u size %zu address %08x eligible %u\n",
++                                    unsigned(d.format), d.width, d.height, key.levels, entry->source_bytes, d.address, unsigned(small));
++                        }
+                         if (generation && generation == entry->generation) entry->volatile_data = true;
+                         if (!update_rows(*entry, hash)) decode(*entry);
+                     }
+@@ -1544,6 +1670,7 @@ struct GlesDirect::Impl {
+             }
+         } else {
+             auto created = std::make_unique<Texture>();
++            if (palette_bytes(d.format)) ++stats.qa_texture_new_paletted;
+             created->key = key; created->key_hash = key_hash;
+             decode(*created);
+             created->generation = generation_of(*created);
+@@ -2211,6 +2338,7 @@ struct GlesDirect::Impl {
+         publish();
+     }
+     void evict_textures() {
++        prune_small_images();
+         while (textures.size() > limits.textures || stats.texture_bytes > limits.texture_bytes) {
+             const bool in_use_fits = textures.size() <= limits.textures && stats.texture_bytes <= limits.texture_bytes_in_use;
+             if (in_use_fits && textures_in_use == frame) return;
+@@ -2221,9 +2349,11 @@ struct GlesDirect::Impl {
+             if ((*oldest)->validated + 1 >= frame && in_use_fits) { textures_in_use = frame; return; }
+             const auto range = texture_index.equal_range((*oldest)->key_hash);
+             for (auto it = range.first; it != range.second; ++it) if (it->second == oldest->get()) { texture_index.erase(it); break; }
+-            retire_texture((*oldest)->name);
++            if (!(*oldest)->small) retire_texture((*oldest)->name);
+             stats.texture_bytes -= (*oldest)->bytes;
+             textures.erase(oldest);
++            prune_small_images();
++            ++stats.qa_texture_evictions;
+             textures_changed();
+         }
+     }
+@@ -2985,16 +3115,30 @@ struct GlesDirect::Impl {
+             if (status.error == DrawError::guard_band && misses_scissor(state, draw, memory)) { ++stats.culled_draws; return true; }
+             throw std::runtime_error(status.message);
+         }
+-        if (!(batch.valid && batch.program == p && batch.segment == segment && batch.frame == frame &&
+-              batch.state == planned_index && batch.expanded == expanded && !limits.verify_textures)) {
++        const auto planned = state_view(planned_index);
++        bool bindings_current = batch.valid && batch.program == p && batch.segment == segment &&
++                                batch.frame == frame && batch.state == planned_index &&
++                                batch.expanded == expanded && !limits.verify_textures;
++        // A TLUT upload can change the colors at the same texture/palette addresses without
++        // changing the draw's register-derived plan. Validate palette contents before reusing bindings.
++        if (bindings_current) {
++            for (unsigned map = 0; map < 8; ++map) if (p->plan->maps & (1u << map)) {
++                if (palette_generation(state, planned.textures[map]) != batch.palettes[map]) {
++                    bindings_current = false;
++                    break;
++                }
++            }
++        }
++        if (!bindings_current) {
+             std::array<GLuint, 8> names{}, samplers_used{};
+-            const auto planned = state_view(planned_index);
++            std::array<std::uint64_t, 8> palettes{};
+             for (unsigned map = 0; map < 8; ++map) if (p->plan->maps & (1u << map)) {
+                 names[map] = texture(state, map, planned.textures[map], memory, cmpr);
+                 samplers_used[map] = sampler(planned.textures[map].sampler);
++                palettes[map] = palette_generation(state, planned.textures[map]);
+             }
+             batch = {true, segment, frame, p, planned_index, names, samplers_used, expanded,
+-                     batched_zero_alpha_exact(*p->plan, planned.raster_state) ? batched_zero_alpha : 0u};
++                     batched_zero_alpha_exact(*p->plan, planned.raster_state) ? batched_zero_alpha : 0u, palettes};
+         }
+         // Batched programs read no position or normal matrix, and only the material lanes of
+         // channels with a register material: blocks that differ elsewhere are shared.
+@@ -3751,6 +3895,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
+     return impl_->link_internal(words, vertex, fragment);
+ }
+ void GlesDirect::flush() { impl_->flush(); }
++// Only called by GlesRenderer once the owner and GL queues are drained.
++void GlesDirect::set_render_divisor(int divisor) { impl_->target.divisor = divisor; }
+ void GlesDirect::discard_draws() { impl_->flush(true); }
+ std::uint64_t GlesDirect::rendered_flushes() const { return impl_->rendered_flushes; }
+ void GlesDirect::next_frame() { ++impl_->frame; impl_->textures_changed(); impl_->pack_loose(); impl_->prune_compositions(); }
+diff --git a/src/gx/gles/renderer.cpp b/src/gx/gles/renderer.cpp
+index 2f32ca6..c06de61 100644
+--- a/src/gx/gles/renderer.cpp
++++ b/src/gx/gles/renderer.cpp
+@@ -292,19 +292,19 @@ struct GlesRenderer::Impl {
+     GlesLimits limits;
+     const int efb_width = EfbLayout::width, efb_height = limits.efb.height, efb_strip_height = limits.efb.strip_height();
+     // The EFB's render targets hold one pixel per divisor x divisor EFB pixels.
+-    const int divisor = limits.render_divisor;
+-    const int render_width = efb_width / divisor, render_height = efb_height / divisor, render_strip_height = efb_strip_height / divisor;
++    int divisor = limits.render_divisor;
++    int render_width = efb_width / divisor, render_height = efb_height / divisor, render_strip_height = efb_strip_height / divisor;
+     // Internal shaders address EFB rows from the top, as GX does, through GX_EFB_TOP. Those that fetch
+     // EFB texels (reads_efb) do so by EFB pixel.
+-    void define_efb(GlesDrawPipeline& pipeline, bool reads_efb) const {
++    void define_efb(GlesDrawPipeline& pipeline, bool reads_efb, int shader_divisor) const {
+         const auto end = pipeline.fragment.find('\n') + 1;
+         pipeline.fragment.insert(end, "#define GX_EFB_TOP " + std::to_string(efb_height - 1) + "\n#define GX_STRIP_TOP " +
+                                           std::to_string(efb_strip_height - 1) + "\n");
+-        if (reads_efb && divisor > 1)
+-            pipeline.fragment.insert(end, "#define texelFetch(image,pixel,lod) texelFetch(image,(pixel)/" + std::to_string(divisor) + ",lod)\n");
++        if (reads_efb && shader_divisor > 1)
++            pipeline.fragment.insert(end, "#define texelFetch(image,pixel,lod) texelFetch(image,(pixel)/" + std::to_string(shader_divisor) + ",lod)\n");
+     }
+     GLuint link_efb_program(GlesDrawPipeline pipeline, bool reads_efb = true) const {
+-        define_efb(pipeline, reads_efb);
++        define_efb(pipeline, reads_efb, divisor);
+         return link_internal(pipeline);
+     }
+     // GL thread: one of the renderer's own programs, from the program cache when there is one;
+@@ -316,25 +316,30 @@ struct GlesRenderer::Impl {
+     // The programs whose first use comes during play, by what their sources depend on.
+     enum class Internal : std::uint32_t { resident_copy = 1, strip_copy, strip_tiles };
+     GLuint link_internal(Internal kind, std::uint32_t mode = 0, std::uint32_t count = 0) const {
+-        return link_internal(internal_pipeline(kind, mode, count), {internal_program_word, std::uint32_t(kind), mode, count});
++        std::vector<std::uint32_t> words{internal_program_word, std::uint32_t(kind), mode, count};
++        if (kind == Internal::resident_copy && divisor != limits.render_divisor)
++            words.push_back(std::uint32_t(divisor));
++        return link_internal(internal_pipeline(kind, mode, count, divisor), words);
+     }
+-    GlesDrawPipeline internal_pipeline(Internal kind, std::uint32_t mode, std::uint32_t count) const {
++    GlesDrawPipeline internal_pipeline(Internal kind, std::uint32_t mode, std::uint32_t count, int shader_divisor) const {
+         switch (kind) {
+-        case Internal::resident_copy: return resident_pipeline(mode, count);
++        case Internal::resident_copy: return resident_pipeline(mode, count, shader_divisor);
+         case Internal::strip_copy: return strip_pipeline(mode, count);
+         case Internal::strip_tiles: return tiles_pipeline();
+         }
+         throw std::logic_error("unknown internal program");
+     }
+     std::optional<GlesInternalPrograms::Sources> internal_sources(const std::vector<std::uint32_t>& words) const {
+-        if (words.size() != 4 || words[0] != internal_program_word || words[1] < std::uint32_t(Internal::resident_copy) ||
++        if ((words.size() != 4 && words.size() != 5) || words[0] != internal_program_word || words[1] < std::uint32_t(Internal::resident_copy) ||
+             words[1] > std::uint32_t(Internal::strip_tiles)) return std::nullopt;
+         const auto kind = Internal(words[1]);
+         const auto copy = copy_of_mode(words[2]);
+         const auto limit = kind == Internal::strip_tiles ? 0 : kind == Internal::strip_copy ? draw_targets : unsigned(merged_targets);
+         const bool fast_format = copy.format == 1 || copy.format == 4 || copy.format == 6 || (copy.format >= 7 && copy.format <= 10);
+         if (words[3] > limit || (limit && !words[3]) || copy.format > 12 || ((words[2] & copy_mode_fast) && !fast_format)) return std::nullopt;
+-        auto p = internal_pipeline(kind, words[2], words[3]);
++        if (words.size() == 5 && (kind != Internal::resident_copy || (words[4] != 1 && words[4] != 2)))
++            return std::nullopt;
++        auto p = internal_pipeline(kind, words[2], words[3], words.size() == 5 ? int(words[4]) : limits.render_divisor);
+         return GlesInternalPrograms::Sources{std::move(p.vertex), std::move(p.fragment)};
+     }
+     // GLSL constant uEfb: the EFB frame size in pixels.
+@@ -1646,20 +1651,26 @@ void main(){
+                         " highp vec2 p=vec2(uTaps.x+gl_FragCoord.x,uEfb.y-uTaps.y-gl_FragCoord.y)/uEfb;\n"
+                         " highp vec2 d=vec2(0.0,uTaps.z/uEfb.y);\n"
+                         " color=vec4(0.5*(texture(uImage,p+d).rgb+texture(uImage,p-d).rgb),1.0);\n}\n";
+-        copy_rgb_taps_program = link_internal(taps);
+-        glUseProgram(copy_rgb_taps_program);
+-        glUniform1i(glGetUniformLocation(copy_rgb_taps_program, "uImage"), 0);
+-        copy_rgb_taps = glGetUniformLocation(copy_rgb_taps_program, "uTaps");
+-        copy_rgb_program = link_efb_program(copy); present_rgb_program = link_efb_program(present, false);
+-        stats.shader_compiles += 2;
++        if (!copy_rgb_taps_program) {
++            copy_rgb_taps_program = link_internal(taps);
++            glUseProgram(copy_rgb_taps_program);
++            glUniform1i(glGetUniformLocation(copy_rgb_taps_program, "uImage"), 0);
++            copy_rgb_taps = glGetUniformLocation(copy_rgb_taps_program, "uTaps");
++        }
++        copy_rgb_program = link_efb_program(copy);
++        ++stats.shader_compiles;
+         glUseProgram(copy_rgb_program);
+         glUniform1i(glGetUniformLocation(copy_rgb_program, "uImage"), 0);
+         copy_rgb_geometry = glGetUniformLocation(copy_rgb_program, "uGeometry");
+         copy_rgb_filter = glGetUniformLocation(copy_rgb_program, "uFilter");
+-        glUseProgram(present_rgb_program);
+-        glUniform1i(glGetUniformLocation(present_rgb_program, "uImage"), 0);
+-        present_rgb_source = glGetUniformLocation(present_rgb_program, "uSource");
+-        present_rgb_destination = glGetUniformLocation(present_rgb_program, "uDestination");
++        if (!present_rgb_program) {
++            present_rgb_program = link_efb_program(present, false);
++            ++stats.shader_compiles;
++            glUseProgram(present_rgb_program);
++            glUniform1i(glGetUniformLocation(present_rgb_program, "uImage"), 0);
++            present_rgb_source = glGetUniformLocation(present_rgb_program, "uSource");
++            present_rgb_destination = glGetUniformLocation(present_rgb_program, "uDestination");
++        }
+         gl_check("native RGB display-copy/presentation shader");
+     }
+     // Fast shading copies colour formats without the 4/5/6-bit channel quantization
+@@ -1848,7 +1859,7 @@ vec4 decode(ivec4 c){
+  return vec4(d)/255.0;
+ }
+ )GLSL";
+-    GlesDrawPipeline resident_pipeline(std::uint32_t mode, unsigned count) const {
++    GlesDrawPipeline resident_pipeline(std::uint32_t mode, unsigned count, int shader_divisor) const {
+         const TextureCopy p = copy_of_mode(mode);
+         const bool fast = mode & copy_mode_fast, below = p.split;
+         GlesDrawPipeline pipeline;
+@@ -1916,7 +1927,7 @@ ivec4 pair(int x,int y){
+  color=decode(c);
+ })GLSL";
+         if (count > 1) pipeline.fragment = with_outputs(pipeline.fragment, count);
+-        define_efb(pipeline, true);
++        define_efb(pipeline, true, shader_divisor);
+         return pipeline;
+     }
+     // Renders copy plans[0] into the targets of count copies in one pass: a blit writes every
+@@ -3479,6 +3490,105 @@ void GlesRenderer::stop_submission() {
+     q.running = false; q.id = {};
+ }
+ void GlesRenderer::set_swap(std::function<void()> swap) { impl_->swap = std::move(swap); }
++bool GlesRenderer::set_render_divisor(int requested) {
++    auto& g = *impl_;
++    g.check_owner();
++    if (requested == g.divisor) return true;
++    if ((requested != 1 && requested != 2) || g.limits.direct.shading != DirectShading::fast ||
++        g.efb_height % requested || g.efb_strip_height % requested || g.failed ||
++        g.bloom_open || g.offscreen_open || g.skipping ||
++        std::any_of(g.snapshot_refs.begin(), g.snapshot_refs.end(), [](unsigned n) { return n != 0; }) ||
++        std::any_of(g.depth_readbacks.begin(), g.depth_readbacks.end(), [](const auto& r) { return r.refs != 0; }))
++        return false;
++    g.flush_copies();
++    g.flush_direct();
++    bool changed = false;
++    // The old EFB is untouched until both resizes have passed GL validation.
++    g.execute([&] {
++        g.settle_strip();
++        GLuint targets[4] = {};
++        GLuint temporary = 0;
++        glGenFramebuffers(1, &temporary);
++        glGenTextures(4, targets);
++        glDisable(GL_SCISSOR_TEST);
++        glActiveTexture(GL_TEXTURE0);
++        const auto attach = [](GLenum slot, GLuint value) {
++            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, slot, GL_TEXTURE_2D, value, 0);
++        };
++        const auto preserve = [&](GLuint previous, int height, unsigned index) {
++            if (!height) return true;
++            const int new_w = g.efb_width / requested, new_h = height / requested;
++            glBindTexture(GL_TEXTURE_2D, targets[index]);
++            glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, new_w, new_h);
++            glBindTexture(GL_TEXTURE_2D, targets[index + 1]);
++            glTexStorage2D(GL_TEXTURE_2D, 1, GL_DEPTH_COMPONENT24, new_w, new_h);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
++            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, temporary);
++            attach(GL_COLOR_ATTACHMENT0, targets[index]);
++            attach(GL_DEPTH_ATTACHMENT, targets[index + 1]);
++            if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return false;
++            glBindFramebuffer(GL_READ_FRAMEBUFFER, previous);
++            glBlitFramebuffer(0, 0, g.render_width, height / g.divisor,
++                              0, 0, new_w, new_h, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
++            return glGetError() == GL_NO_ERROR;
++        };
++        if (!preserve(g.framebuffer, g.efb_height, 0) || !preserve(g.strip_framebuffer, g.efb_strip_height, 2)) {
++            glDeleteFramebuffers(1, &temporary);
++            glDeleteTextures(4, targets);
++            glBindFramebuffer(GL_FRAMEBUFFER, g.framebuffer);
++            while (glGetError() != GL_NO_ERROR) {}
++            return;
++        }
++        glDeleteFramebuffers(1, &temporary);
++        auto replace = [&](GLuint target, GLuint& color, GLuint& depth, unsigned index) {
++            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
++            attach(GL_COLOR_ATTACHMENT0, targets[index]);
++            attach(GL_DEPTH_ATTACHMENT, targets[index + 1]);
++            std::swap(color, targets[index]);
++            std::swap(depth, targets[index + 1]);
++        };
++        replace(g.framebuffer, g.color, g.depth, 0);
++        if (g.color_framebuffer) {
++            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g.color_framebuffer);
++            attach(GL_COLOR_ATTACHMENT0, g.color);
++        }
++        if (g.efb_strip_height) replace(g.strip_framebuffer, g.strip_color, g.strip_depth, 2);
++        glDeleteTextures(4, targets);
++        glBindFramebuffer(GL_FRAMEBUFFER, g.framebuffer);
++        for (const auto& p : g.resident_programs) glDeleteProgram(p.name);
++        g.resident_programs.clear();
++        // Keep existing RGB XFBs presentable immediately, before the next EFB copy.
++        for (auto* p : {&g.copy_program, &g.copy_rgb_program}) {
++            if (*p) glDeleteProgram(*p);
++            *p = 0;
++        }
++        for (auto program : g.bloom.programs) if (program) glDeleteProgram(program);
++        glDeleteFramebuffers(3, g.bloom.framebuffers);
++        glDeleteTextures(3, g.bloom.textures);
++        if (g.bloom.scene) glDeleteTextures(1, &g.bloom.scene);
++        g.bloom = {};
++        if (g.offscreen_color) glDeleteTextures(1, &g.offscreen_color);
++        if (g.offscreen_depth) glDeleteTextures(1, &g.offscreen_depth);
++        g.offscreen_color = g.offscreen_depth = 0;
++        g.divisor = requested;
++        g.render_width = g.efb_width / requested;
++        g.render_height = g.efb_height / requested;
++        g.render_strip_height = g.efb_strip_height / requested;
++        gl_check("EFB resolution change");
++        changed = true;
++    }, true);
++    if (changed) {
++        if (g.direct) g.direct->set_render_divisor(requested);
++        ++g.efb_writes;  // live depth and shared snapshots must be sampled at the new density.
++        g.last_snapshot = -1;
++    }
++    return changed;
++}
++
+ void GlesRenderer::set_frames_in_flight(unsigned frames) {
+     STARLET_GX_TRACE_RENDERER(frames_in_flight, [&](trace::Encoder& e) { e.w.u32(frames); });
+     auto& g = *impl_; g.require_ready();
+diff --git a/tests/card/sdk_card_tests.cpp b/tests/card/sdk_card_tests.cpp
+index a129c9c..e80594e 100644
+--- a/tests/card/sdk_card_tests.cpp
++++ b/tests/card/sdk_card_tests.cpp
+@@ -312,14 +312,40 @@ void persistence() {
+ // leaves the old file.
+ void rename_safe_writes() {
+     const std::string path = folder + "/" + save_gci;
+-    write_bytes(path + ".tmp", {0xDE, 0xAD});
++    const std::vector<u8> saved = read_bytes(path);
++    expect(saved.size() == 0x40 + 27 * 0x2000, "have an intact on-disk save");
++    // A partial current-format replacement must not displace the last good data.
++    const std::string partial = path + ".tmp-00000000";
++    write_bytes(partial, {0xDE, 0xAD});
++    expect(count_suffix(folder, ".tmp-00000000") == 1, "partial write fixture exists");
+     remount("mount with a stale temporary file");
+     free_space(0, 251 - 27, 126, "a temporary file is not on the card");
++    expect(count_suffix(folder, ".tmp-00000000") == 0, "partial replacement was discarded");
++    expect(read_bytes(path) == saved, "partial replacement left the GCI untouched");
+     CARDFileInfo info;
+     expect_result(CARDOpen(0, save_name, &info), CARD_RESULT_READY, "open beside a temporary file");
+     fill(buffer, 0x2000, 0x55);
+     expect_result(CARDWrite(&info, buffer, 0x2000, 0), CARD_RESULT_READY, "write over a stale temporary file");
+-    expect(count_suffix(folder, ".tmp") == 0, "the temporary file became the GCI");
++    // Reconstruct a complete save left after sync, but before the rename.
++    const std::vector<u8> written = read_bytes(path);
++    expect(written.size() == saved.size() && written != saved, "write reached disk");
++    u32 crc = ~0u;
++    for (const u8 byte : written) {
++        crc ^= byte;
++        for (int i = 0; i < 8; ++i)
++            crc = (crc >> 1) ^ ((crc & 1) ? 0xEDB88320u : 0u);
++    }
++    char suffix[16];
++    std::snprintf(suffix, sizeof suffix, ".tmp-%08x", unsigned(~crc));
++    write_bytes(path, saved);
++    write_bytes(path + suffix, written);
++    remount("mount after sync but before rename");
++    expect(count_suffix(folder, suffix) == 0, "complete replacement was consumed");
++    expect(read_bytes(path) == written, "complete replacement recovered byte for byte");
++    expect_result(CARDOpen(0, save_name, &info), CARD_RESULT_READY, "open recovered save");
++    std::memset(other, 0, 0x2000);
++    expect_result(CARDRead(&info, other, 0x2000, 0), CARD_RESULT_READY, "read recovered save");
++    expect(std::memcmp(other, buffer, 0x2000) == 0, "read returns the recovered data");
+ 
+     if (geteuid() == 0) {
+         std::printf("card: running as root, skipping the read-only folder case\n");
+diff --git a/tests/gx/gles/renderer_tests.cpp b/tests/gx/gles/renderer_tests.cpp
+index e1ac555..deeff73 100644
+--- a/tests/gx/gles/renderer_tests.cpp
++++ b/tests/gx/gles/renderer_tests.cpp
+@@ -736,6 +736,61 @@ void large_texture_working_set() {
+     small.direct.texture_bytes_in_use = 4096;
+     check(uploads(small) > count, "the budget for textures in use still evicts");
+ }
++void reuses_small_texture_variants() {
++    GlesLimits limits;
++    limits.direct.reuse_small_textures = true;
++    GlesRenderer renderer(limits);
++    Fixture f;
++    const auto command = f.command();
++    const auto draw = [&](std::uint8_t value) {
++        std::fill(f.memory.bytes.begin(), f.memory.bytes.end(), value);
++        renderer.present(640, 480);
++        renderer.draw_direct(f.decoder.state(), command, f.memory);
++        renderer.wait_until_idle();
++        check(!renderer.failed() && fake::draw_first == value, "draw samples the exact small texture contents");
++    };
++    draw(0xa5); draw(0x42); draw(0xa5);
++    auto stats = renderer.stats().direct;
++    check(stats.texture_uploads == 2 && stats.small_texture_hits == 1,
++          "alternating small texture content avoids a redundant upload");
++    // A different source address with exactly the same pixels also shares its image.
++    f.memory.bytes.resize(1024);
++    f.bp(0x97, (0x8000u + 0x100u) >> 5);
++    draw(0xa5);
++    stats = renderer.stats().direct;
++    check(stats.texture_uploads == 2 && stats.small_texture_hits == 2,
++          "identical pixels at a different address reuse the same immutable GL texture");
++}
++void reuses_small_indexed_texture_variants() {
++    GlesLimits limits;
++    limits.direct.reuse_small_textures = true;
++    GlesRenderer renderer(limits);
++    Fixture f;
++    f.bp(0x9b, 1);
++    f.bp(0x8b, 7u | (7u << 10) | (8u << 20));
++    std::array<std::uint8_t, 32> palette{};
++    palette[2] = palette[3] = 0x32;
++    palette[4] = palette[5] = 0x64;
++    const auto draw = [&](std::uint8_t value, std::uint8_t red) {
++        std::fill(f.memory.bytes.begin(), f.memory.bytes.end(), value);
++        renderer.present(640, 480);
++        renderer.draw_direct(f.decoder.state(), f.command(), f.memory);
++        renderer.wait_until_idle();
++        check(!renderer.failed() && fake::draw_first == red, "draw samples the exact indexed texels and palette");
++    };
++    check(bool(f.decoder.load_tlut((1u << 10) | 1u, {palette.data(), palette.size()})), "CI4 palette load");
++    draw(0x11, 0x32); draw(0x22, 0x64); draw(0x11, 0x32);
++    check(renderer.stats().direct.texture_uploads == 2 && renderer.stats().direct.small_texture_hits == 1,
++          "alternating CI4 content reuses the original texture");
++    palette[2] = palette[3] = 0x93;
++    check(bool(f.decoder.load_tlut((1u << 10) | 1u, {palette.data(), palette.size()})), "CI4 palette reload");
++    draw(0x11, 0x93);
++    check(renderer.stats().direct.texture_uploads == 3, "a new palette never reuses stale colors");
++    palette[2] = palette[3] = 0x32;
++    check(bool(f.decoder.load_tlut((1u << 10) | 1u, {palette.data(), palette.size()})), "restore CI4 palette");
++    draw(0x11, 0x32);
++    check(renderer.stats().direct.texture_uploads == 3, "the original palette still has its own valid texture");
++}
+ void direct_draw_path() {
+     GlesRenderer renderer; Fixture f; const auto command=f.command();
+     const auto before=fake::draws;
+@@ -3311,7 +3366,7 @@ int main() {
+         validation_precedes_mutation();
+         warm_shader_validation(); rgb8_replacement_boundary(); clear_boundary(); waiting_clears(); efb_layout_boundary();
+         display_copy_boundary(); repeated_presentation();
+-        large_texture_working_set(); direct_draw_path(); live_depth_peeks_share_a_readback(); strip_row_peeks(); split_clear_waits_per_target(); asynchronous_depth_readback();
++        large_texture_working_set(); reuses_small_texture_variants(); reuses_small_indexed_texture_variants(); direct_draw_path(); live_depth_peeks_share_a_readback(); strip_row_peeks(); split_clear_waits_per_target(); asynchronous_depth_readback();
+         rejected_program_skips_draws();
+         unready_program_policy();
+         program_reuse_across_tev_colours();
