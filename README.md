@@ -2,7 +2,7 @@
 
 An unofficial, source-only GameCube port project for Linux ARM64 handhelds, primarily the GKD Pixel 2 running ZyperOS. Earlier work targeted the R36S. It uses **Gekko Recomp** and **Starlet** to translate the original PowerPC executable to native ARM64 code and provide its graphics, disc, controller, audio, DSP, and timing interfaces.
 
-**Experimental / not a finished release.** The best tested private performance build runs many areas at or near full speed, but heavy four-enemy battles and late-game spells still miss the performance target. The source baseline below is not byte-identical to that private optimized build; the later optimization source and findings are provided separately under [research](research/README.md). No hardware test was performed for this source export.
+**Experimental / not a finished release.** The latest tested private build runs the verified field battle near full speed. Earlier heavy four-enemy battles and late-game spells missed the performance target and still need a matched retest. The source baseline below is not byte-identical to that private optimized build; the later optimization source and findings are provided separately under [research](research/README.md). No hardware test was performed for this source export.
 
 ## What you need
 
@@ -27,9 +27,15 @@ The source dependencies are pinned in [dependencies.json](dependencies.json); th
 
 For a GKD Ports package, place the locally built runtime, config and launcher in a game directory in Ports. Supply your own local discs, keep the save and cache directories writable, and use a single launch entry. The research launcher documents the tested GKD controller map and stock clock/thermal safeguards. It is not a ready-to-deploy public release.
 
-## Tested performance of the optimized private build (not this baseline)
+## Current tested performance (GKD Pixel 2 private build)
 
-The goal is **97% original-speed game clock and at least 27 unique rendered FPS simultaneously**, ideally 100% and 30 FPS. Selected measured active intervals on GKD Pixel 2:
+The goal is **97% original-speed game clock and at least 27 unique rendered FPS simultaneously**, ideally 100% and 30 FPS.
+
+**December 24, latest installed runtime:** a real field battle averaged 99.90% original game speed (eight three-second active-update windows; minimum 99.88%). Five overlapping renderer measurements averaged 29.64 drawn FPS (minimum 28.4, maximum 30.0). Skit entry and exit, battle entry, victory and return to the world were verified, with no ring underruns or dropped audio writes in that test. These measurements are drawn FPS, not an independent unique-frame measurement.
+
+### Earlier stress-test results (historical)
+
+The following measurements are from earlier optimized builds, before the latest transition and correctness fixes. They document the remaining historical performance bottlenecks; the same heavy encounters have not been re-benchmarked in the current release:
 
 | Scenario | Game clock | Unique FPS |
 |---|---:|---:|
