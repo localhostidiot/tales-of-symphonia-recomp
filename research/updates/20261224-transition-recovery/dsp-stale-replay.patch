@@ -1,0 +1,60 @@
+--- a/research/production-hooks/audio/dsp-worker.cpp
++++ b/research/production-hooks/audio/dsp-worker.cpp
+@@ -4,6 +4,7 @@
+ // microcode is identified by a hash of its IRAM image, then served by Starlet's host model.
+ // GCRT_DSP_LLE runs Dolphin's DSP interpreter instead (dsp_lle.hpp).
+ #include "gcrt/devices.hpp"
++#include "ax-replay-guard.hpp"
+ #include "gcrt/dsp.hpp"
+ #include "gcrt/gx.hpp"
+ #include "gcrt/runtime.hpp"
+@@ -450,6 +451,25 @@
+         ai_event=schedule_at(now+movie_retry,[this]{movie_tick();});
+         movie_report(now);
+     }
++    tos_port::AxReplayGuard stale_guard;
++    std::uint64_t stale_blocks=0,stale_run=0;
++    bool prior_ai_pending=false;
++    void guard_ax_replay(std::vector<std::int16_t>& pcm, std::uint32_t address,
++                         std::uint32_t bytes, bool movie_refill) {
++        static const bool enabled=std::getenv("TOS_AUDIO_STALE_GUARD")!=nullptr;
++        static const bool diag=std::getenv("TOS_DIAG_AI_REPEAT")!=nullptr;
++        if(bytes!=640) {stale_guard.reset(); stale_run=0; return;}
++        if(stale_guard.process(pcm,address,ai_commit,rate(),movie_refill,enabled,diag,prior_ai_pending)) {
++            ++stale_blocks; ++stale_run;
++            if(diag&&stale_run==1)
++                log("TOS AI stale burst start: total=%llu descriptor=%llu addr=%08x t=%.3f muted=%u\n",
++                    (unsigned long long)stale_blocks,(unsigned long long)ai_commit,address,now_ns()/1e9,unsigned(enabled));
++        } else if(stale_run) {
++            if(diag) log("TOS AI stale burst end: frames=%llu total=%llu t=%.3f muted=%u\n",
++                (unsigned long long)stale_run,(unsigned long long)stale_blocks,now_ns()/1e9,unsigned(enabled));
++            stale_run=0;
++        }
++    }
+     unsigned rate() const { return (ai_cr & 0x40) ? 32000 : 48000; }
+     std::uint32_t ai_blocks() const { return regs[0x36 / 2] & 0x7FFF; }
+     std::uint32_t ai_blocks_left() const {
+@@ -468,6 +488,7 @@
+         if (ai_event) cancel(ai_event);
+         ai_event = 0;
+         ai_period = 0;
++        stale_guard.reset(); prior_ai_pending=false;
+         movie_clear();
+     }
+     void play_block(bool movie_refill=false) {
+@@ -483,6 +504,7 @@
+             const std::uint8_t* p = phys(address);
+             for (std::uint32_t i = 0; i < frames * 2; ++i)
+                 samples[i] = static_cast<std::int16_t>((p[i * 2] << 8) | p[i * 2 + 1]);
++            guard_ax_replay(samples,address,bytes,movie_refill);
+             sink(samples.data(), frames, rate());
+         }
+         // Blocks follow each other at the sample rate: a late event shortens the next block's
+@@ -503,6 +525,7 @@
+             ai_event=0;
+             if(movie_guard()){movie_tick();return;}
+             movie_clear();
++            prior_ai_pending=(regs[5]&CR_AIDINT)!=0;
+             regs[5] |= CR_AIDINT;
+             interrupts_changed();
+             if (regs[0x36 / 2] & 0x8000) play_block();

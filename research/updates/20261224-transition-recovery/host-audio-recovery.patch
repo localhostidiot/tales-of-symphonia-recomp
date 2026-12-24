@@ -1,0 +1,110 @@
+--- a/src/host/audio_output.cpp
++++ b/src/host/audio_output.cpp
+@@ -9,6 +9,7 @@
+ #endif
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <chrono>
+ #include <cstdio>
+@@ -97,8 +98,10 @@
+     // buffer plus four slices; underruns count from then.
+     std::size_t start_level = 0;
+     std::atomic<bool> primed{false};
++    bool recovering = false; // only touched by the device callback while running
+     std::atomic<bool> device_open{false};
+     std::atomic<unsigned> sample_rate{0}, device_frames{0}, ring_frames{0}, peak{0};
++    std::atomic<std::uint64_t> drift_trims{0};
+     std::atomic<std::uint64_t> frames{0}, nonzero{0}, underruns{0}, underrun_frames{0}, dropped_writes{0},
+         dropped_frames{0};
+     mutable std::mutex error_mutex;
+@@ -157,10 +160,29 @@
+             primed.store(true, std::memory_order_relaxed);
+         }
+         const std::size_t got = ring.read(out, count);
++        const auto fade = [](std::int16_t* p, std::size_t n, bool in) noexcept {
++            if (!n) return;
++            for (std::size_t i = 0; i < n; ++i) {
++                const auto gain = std::int32_t(in ? i + 1 : n - 1 - i);
++                for (unsigned c = 0; c < 2; ++c)
++                    p[2*i+c] = std::int16_t(std::int32_t(p[2*i+c]) * gain / std::int32_t(n));
++            }
++        };
++        if (recovering && got) {
++            fade(out, std::min<std::size_t>(got, rate / 500), true);
++            recovering = false;
++        }
+         if (got == count) return;
++        // After confirmed starvation, attenuate only received samples and
++        // play silence until the normal reserve is restored. Do not invent
++        // missing samples or touch the guest DSP or its clock.
++        const auto tail = std::min<std::size_t>(got, rate / 500);
++        fade(out + (got - tail) * 2, tail, false);
+         std::memset(out + got * 2, 0, (count - got) * 4);
+         underruns.fetch_add(1, std::memory_order_relaxed);
+         underrun_frames.fetch_add(count - got, std::memory_order_relaxed);
++        recovering = true;
++        primed.store(false, std::memory_order_relaxed);
+     }
+ 
+     void probe_alsa(bool params) const {
+@@ -366,8 +388,19 @@
+     void start(Mode opened, unsigned sample_rate_hz, std::size_t ring_capacity) {
+         const std::size_t slice = rate / 200;
+         start_level = device_frames.load() + 4 * slice;
++        if (opened == Mode::push) {
++            if (const char* v = std::getenv("TOS_AUDIO_PREFILL_MS")) {
++                char* e = nullptr;
++                const auto ms = std::strtoul(v, &e, 10);
++                if (e && !*e && ms >= 40 && ms <= 220) {
++                    const auto requested = std::size_t(rate) * ms / 1000;
++                    start_level = std::max(start_level, std::min(requested, ring_capacity > 2 * slice ? ring_capacity - 2 * slice : start_level));
++                }
++            }
++        }
+         ring_capacity = std::max(ring_capacity, start_level + 4 * slice);
+         ring.reset(ring_capacity);
++        std::fprintf(stderr, "TOS audio ring: capacity %zu, prime %zu frames\n", ring_capacity, start_level);
+         ring_frames = unsigned(ring_capacity);
+         mode = opened;
+         running.store(true, std::memory_order_release);
+@@ -390,7 +423,9 @@
+             throw std::invalid_argument("audio output: sample rate " + std::to_string(sample_rate_hz) + " Hz is out of range");
+         rate = sample_rate_hz;
+         primed = false;
++        recovering = false;
+         peak = 0;
++        drift_trims = 0;
+         device_frames = 0;
+         for (auto* counter : {&frames, &nonzero, &underruns, &underrun_frames, &dropped_writes, &dropped_frames}) *counter = 0;
+         open_device();
+@@ -441,6 +476,28 @@
+ bool AudioOutput::write(const std::int16_t* frames, std::size_t count) noexcept {
+     auto& s = *impl_;
+     if (s.mode != Mode::push || (!frames && count)) return false;
++    // A clock difference of ~0.1% fills the push ring over time. Trim ONE
++    // stereo frame only near the high-water mark, choosing the quietest
++    // discontinuity. Never alter guest DSP voice rate or game timing.
++    static const bool drift = [] { const char* v = std::getenv("TOS_AUDIO_DRIFT_FIX"); return v && std::strcmp(v,"1")==0; }();
++    std::array<std::int16_t, 512> trimmed{};
++    if (drift && s.primed.load(std::memory_order_relaxed) && count >= 4 && count <= 256 &&
++        s.ring.capacity() > 3 * count && s.ring.level() > s.ring.capacity() - 3 * count) {
++        std::size_t best = 1; int best_cost = 0x7fffffff;
++        for (std::size_t i=1;i+1<count;++i) {
++            int cost=0;
++            for (unsigned c=0;c<2;++c) {
++                const int a=frames[(i-1)*2+c], b=frames[i*2+c], d=frames[(i+1)*2+c];
++                cost += std::abs(a-d) + std::abs(a-b) + std::abs(b-d);
++            }
++            if (cost < best_cost) {best_cost=cost;best=i;}
++        }
++        std::memcpy(trimmed.data(), frames, best*4);
++        std::memcpy(trimmed.data()+best*2, frames+(best+1)*2, (count-best-1)*4);
++        frames=trimmed.data(); --count;
++        const auto n=s.drift_trims.fetch_add(1,std::memory_order_relaxed)+1;
++        if (n==1 || n%320==0) std::fprintf(stderr,"TOS audio drift: %llu single frames trimmed\n",(unsigned long long)n);
++    }
+     if (!s.ring.write(frames, count)) {
+         s.dropped_writes.fetch_add(1, std::memory_order_relaxed);
+         s.dropped_frames.fetch_add(count, std::memory_order_relaxed);

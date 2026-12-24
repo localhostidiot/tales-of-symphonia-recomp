@@ -21,3 +21,5 @@ The standalone public baseline is a starting point; this archive records later n
 ## December 24 follow-up
 
 [Input and combat audio safeguards](updates/20261224-input-audio/README.md) records the tested follow-up, source patches, synthetic tests, and synthetic clipping verification. This remains an experimental source archive, not the original game.
+
+[Transition recovery, repeated disc switching and memory-card retry](updates/20261224-transition-recovery/README.md) documents the latest validated patches and regression tests.

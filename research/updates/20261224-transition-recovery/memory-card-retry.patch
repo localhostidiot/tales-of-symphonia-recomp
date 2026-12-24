@@ -1,0 +1,53 @@
+--- a/runtime/src/exi.cpp
++++ b/runtime/src/exi.cpp
+@@ -117,6 +117,7 @@
+     std::mutex flushing;                   // guards queued_image, queued and storing
+     std::condition_variable wake, idle;
+     std::vector<std::uint8_t> queued_image;
++    std::vector<std::uint8_t> retry_image;  // Latest valid snapshot whose host write failed.
+     bool queued = false, storing = false, writer_started = false;
+     std::uint32_t id = 0;
+     std::uint8_t command[5] = {};
+@@ -166,13 +167,14 @@
+     }
+     // An image the game is still changing does not verify, leaves the folder unchanged and is
+     // stored after the next change.
+-    void store(const std::vector<std::uint8_t>& snapshot, bool final) {
++    starlet::card::Result store(const std::vector<std::uint8_t>& snapshot, bool final) {
+         const std::uint64_t start = now_ns();
+         const auto result = folder->store_image(snapshot.data(), snapshot.size());
+-        if (result != starlet::card::ready && (final || verbosity > 0))
++        if (result != starlet::card::ready && (final || result == starlet::card::io_error || verbosity > 0))
+             log("memory card: image not stored (result %d)\n", int(result));
+         else if (verbosity > 0)
+             log("memory card: stored in %.1f ms\n", (now_ns() - start) / 1e6);
++        return result;
+     }
+     // Guest thread: hands the current image to the writer.
+     void flush() {
+@@ -190,8 +192,10 @@
+                     queued = false;
+                     storing = true;
+                     held.unlock();
+-                    store(snapshot, false);
++                    const auto result = store(snapshot, false);
+                     held.lock();
++                    if (result == starlet::card::io_error) retry_image = std::move(snapshot);
++                    else if (result == starlet::card::ready) retry_image.clear();
+                     storing = false;
+                     idle.notify_all();
+                 }
+@@ -203,7 +207,12 @@
+     void finish() {
+         std::unique_lock<std::mutex> lock(flushing);
+         idle.wait(lock, [this] { return !queued && !storing; });
+-        if (flush_pending.exchange(false)) store(image, true);
++        if (flush_pending.exchange(false)) {
++            const auto result = store(image, true);
++            if (result == starlet::card::ready) retry_image.clear();
++            else if (result == starlet::card::io_error) retry_image = image;
++        }
++        if (!retry_image.empty() && store(retry_image, true) == starlet::card::ready) retry_image.clear();
+     }
+     // Flushes once the card has been quiet for 300 ms, or after 3 s of changes.
+     void flush_when_quiet(unsigned waits) {

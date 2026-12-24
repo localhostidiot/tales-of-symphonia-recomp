@@ -1,0 +1,17 @@
+--- a/research/production-hooks/frontend/frontend.cpp
++++ b/research/production-hooks/frontend/frontend.cpp
+@@ -425,7 +425,13 @@
+     void push(const std::int16_t* samples, std::size_t frames, unsigned rate) {
+         if (!output.is_open() || output.sample_rate() != rate) {
+             output.close();
+-            output.open_push(rate);
++            unsigned buffer_ms = 120;
++            if (const char* v = std::getenv("TOS_AUDIO_BUFFER_MS")) {
++                char* end = nullptr; const auto n = std::strtoul(v, &end, 10);
++                if (end && !*end && n >= 120 && n <= 240) buffer_ms = static_cast<unsigned>(n);
++            }
++            log("TOS audio buffer capacity: %u ms", buffer_ms);
++            output.open_push(rate, buffer_ms);
+             if (const std::string error = output.device_error(); !error.empty() && !reported) {
+                 log("Audio: %s\n", error.c_str());
+                 reported = true;

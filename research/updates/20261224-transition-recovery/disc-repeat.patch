@@ -1,0 +1,40 @@
+--- a/research/production-hooks/movie/di.cpp
++++ b/research/production-hooks/movie/di.cpp
+@@ -97,6 +97,7 @@
+     bool qa_first_id = false;
+     bool tos_swap_queued = false;
+     bool tos_wait_motor_stop = false;
++    std::uint64_t tos_request_generation = 0;
+ 
+     void qa_poll_lid() {
+         // Only enabled in isolated QA. Wait for an explicit operator signal and
+@@ -114,13 +115,15 @@
+         schedule_in(1000000000, [this,saved_movie_mask] {
+             movie_mask=saved_movie_mask;
+             if (qa_alt_disc) {
+-                disc = std::move(qa_alt_disc);
+-                qa_inserted_index = qa_alt_index;movie_mask=qa_alt_movie_mask;
++                std::swap(disc, qa_alt_disc);
++                std::swap(qa_inserted_index, qa_alt_index);
++                std::swap(movie_mask, qa_alt_movie_mask);
+             }
+             head = 0;
+             cvr = (cvr & ~1u) | 4u;
+             qa_drive_error = 0;
+             qa_first_id = true;
++            tos_swap_queued = false;
+             interrupts_changed();
+             log("DI QA: cover closed with disc %u\n", unsigned(qa_inserted_index + 1));
+         });
+@@ -420,7 +423,10 @@
+ extern "C" void hle_TosRequestDisc(gc_ctx* c, std::uint32_t) {
+     if (di.requested_alt_disc(c->r[4])) {
+         di.tos_wait_motor_stop = true;
+-        schedule_in(5000000000ull, [] { di.tos_wait_motor_stop = false; });
++        const auto generation = ++di.tos_request_generation;
++        schedule_in(5000000000ull, [generation] {
++            if (di.tos_request_generation == generation) di.tos_wait_motor_stop = false;
++        });
+     }
+ }
+ 
