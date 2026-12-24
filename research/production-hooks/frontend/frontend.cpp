@@ -199,6 +199,19 @@ bool captured() {
     return ready && spo_input_captured();
 }
 
+bool pixel2_a_event(const SDL_Event& e) {
+    if (!ready || e.type != SDL_CONTROLLERBUTTONDOWN) return false;
+    std::lock_guard<std::timed_mutex> lock(mutex);
+    return ready && !spo_input_captured() && e.cbutton.button == spo_face_button(SDL_CONTROLLER_BUTTON_A);
+}
+
+void reconcile_neutral(bool neutral) {
+    if (!ready || !neutral) return;
+    std::lock_guard<std::timed_mutex> lock(mutex);
+    if (ready && !spo_menu_is_open() && spo_input_captured())
+        spo_input_reset(SPO_ALL_CONTROLLERS);
+}
+
 void event(const SDL_Event& e) {
     if (!ready) return;
     if (e.type == SDL_CONTROLLERDEVICEADDED && open_controllers) open_controllers();
@@ -244,12 +257,16 @@ void frame(SDL_Window* window) {
 #endif
 
 // SDL's events on the thread that owns them; exits once a quit is requested.
-void poll_quit() {
+void poll_quit(const std::function<void(const SDL_Event&)>& observer = {}) {
+    starlet::host::poll_events([&](const SDL_Event& e) {
 #ifdef PORT_HAS_OVERLAY
-    starlet::host::poll_events([](const SDL_Event& e) { overlay::event(e); });
+        const bool before = overlay::captured();
+        overlay::event(e);
+        if (!before && observer) observer(e);
 #else
-    starlet::host::poll_events();
+        if (observer) observer(e);
 #endif
+    });
     if (starlet::host::quit_requested()) starlet::host::exit_now(0);
 }
 
@@ -414,6 +431,29 @@ struct Audio {
                 reported = true;
             }
         }
+        static const bool diag_audio = std::getenv("TOS_DIAG_AUDIO") != nullptr;
+        if (diag_audio) {
+            static std::uint64_t blocks=0, samples_seen=0, clipping=0, zero=0, jumps=0, last_ns=0, late_blocks=0;
+            static int prior[2]={0,0}; static bool have=false;
+            const auto now=now_ns();
+            if(last_ns && now-last_ns>30ull*1000000) ++late_blocks;
+            last_ns=now;
+            for(std::size_t i=0;i<frames;++i) for(unsigned c=0;c<2;++c) {
+                int v=samples[i*2+c];
+                if(v==32767||v==-32768)++clipping;
+                if(v==0)++zero;
+                if(have&&std::abs(v-prior[c])>30000)++jumps;
+                prior[c]=v;
+            }
+            have=frames!=0;
+            ++blocks; samples_seen+=frames;
+            if(blocks%200==0) {
+                log("TOS DIAG AUDIO blocks=%llu frames=%llu rate=%u clips=%llu zeros=%llu large_delta=%llu late_blocks=%llu",
+                    (unsigned long long)blocks,(unsigned long long)samples_seen,rate,(unsigned long long)clipping,
+                    (unsigned long long)zero,(unsigned long long)jumps,(unsigned long long)late_blocks);
+                clipping=zero=jumps=late_blocks=0;
+            }
+        }
         output.write(samples, frames);
     }
 };
@@ -459,8 +499,14 @@ struct Pads {
     // retrace handler), so the port 0 state is sampled there instead of on every SI poll.
     PadState sampled;
     bool have_sample = false;
-    void update() {
+    void update(bool confirm_edge = false) {
         sampled = sample();
+#ifdef PORT_HAS_OVERLAY
+        if (confirm_edge && !overlay::captured())
+#else
+        if (confirm_edge)
+#endif
+            sampled.buttons |= PAD_A;
         have_sample = true;
     }
     PadState read(int port) {
@@ -485,6 +531,14 @@ struct Pads {
             }
             qa_live.apply(0.0, p);
         }
+        static const bool diag_pad = std::getenv("TOS_DIAG_PAD") != nullptr;
+        if (diag_pad) {
+            static std::uint16_t last = 0;
+            if (p.buttons != last) {
+                log("TOS DIAG PAD at %.3fs port=%d buttons=%04x physical=%04x A=%u", (now_ns()-start)/1e9, port, p.buttons, sampled.buttons, bool(p.buttons & PAD_A));
+                last = p.buttons;
+            }
+        }
         return p;
     }
     // After SDL_Init, on the thread that pumps SDL's events.
@@ -496,12 +550,25 @@ struct Pads {
         PadState p;
         p.connected = true;
         open_controllers();
+        auto raw=controllers->state(0);
 #ifdef PORT_HAS_OVERLAY
-        // The menu owns the controller and keyboard while it is open or draining held buttons.
-        if (overlay::captured()) return p;
+        // A missed SDL release must not leave the closed overlay draining forever.
+        // Reset only when connected physical controls and every keyboard key are neutral.
+        if (overlay::captured()) {
+            if (std::getenv("TOS_PIXEL2_LABELS") && raw.connected && raw.buttons == 0 &&
+                std::abs(int(raw.left_x)) < 3932 && std::abs(int(raw.left_y)) < 3932 &&
+                std::abs(int(raw.right_x)) < 3932 && std::abs(int(raw.right_y)) < 3932 &&
+                raw.left_trigger < 4096 && raw.right_trigger < 4096) {
+                int count = 0;
+                const Uint8* keys = SDL_GetKeyboardState(&count);
+                bool neutral = keys != nullptr;
+                for (int i=0; neutral && i<count; ++i) neutral = keys[i] == 0;
+                overlay::reconcile_neutral(neutral);
+            }
+            if (overlay::captured()) return p;
+        }
 #endif
         static const starlet::host::GameCubeMapping layout = mapping();
-        auto raw=controllers->state(0);
         auto device_layout=layout;
         if (std::getenv("TOS_PIXEL2_LABELS")) gcrt::tos_port::apply_pixel2(raw,device_layout);
         const auto pad = starlet::host::to_gamecube(raw,device_layout);
@@ -895,8 +962,19 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
             else sampler_start(1000);
             sampling = true;
         }
-        poll_quit();
-        pads.update();
+        bool confirm_edge = false;
+        poll_quit([&](const SDL_Event& e) {
+            if (!std::getenv("TOS_PIXEL2_LABELS") || e.type != SDL_CONTROLLERBUTTONDOWN) return;
+            auto* controller = SDL_GameControllerFromInstanceID(e.cbutton.which);
+            const char* name = controller ? SDL_GameControllerName(controller) : nullptr;
+            if (!name || std::strcmp(name,"gkd_pixel2_joypad")) return;
+#ifdef PORT_HAS_OVERLAY
+            if (overlay::pixel2_a_event(e)) confirm_edge = true;
+#else
+            if (e.cbutton.button == SDL_CONTROLLER_BUTTON_A) confirm_edge = true;
+#endif
+        });
+        pads.update(confirm_edge);
         if (game.retrace) game.retrace(field);
         gx_flush();
         if (!capture.empty() && field % capture_every == 0) {

@@ -1,0 +1,5 @@
+# Existing launch entry points at the tested new runtime; old executable/launcher retained.
+unset TOS_DIAG_PAD TOS_DIAG_AUDIO
+unset TOS_AX_CLIP_GUARD
+[ "${TOS_AUDIO_CLIP_PROTECTION:-on}" = off ] || export TOS_AX_CLIP_GUARD=1
+# Keep original draw cap, controller mapping, safe stock clock restoration, saves and cache.

@@ -50,3 +50,5 @@ The core technology is the work of Producdevity and the upstream Gekko Recomp/St
 ## Source export validation
 
 The pinned baseline patches applied cleanly, and the source-only baseline cross-compiled and linked successfully as an AArch64 ELF with GCC 13 using the local SDL2/GLES target sysroot (126 build steps). The disc header checker passed synthetic valid and invalid header tests. The exported baseline has not been run on a handheld, and the separate research overrides are not yet integrated into this baseline.
+
+Latest follow-up: [December 24 input and audio safeguard research](research/updates/20261224-input-audio/README.md), for the GKD Pixel 2, with original sample-rate and timing behavior retained. No game content is shipped.

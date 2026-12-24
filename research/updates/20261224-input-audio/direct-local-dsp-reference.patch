@@ -1,0 +1,33 @@
+--- a/tools/dsp_replay/dsp_replay.cpp
++++ b/tools/dsp_replay/dsp_replay.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include "starlet/dsp/recording.hpp"
+ 
++#include "Common/MemoryUtil.h"
+ #include <algorithm>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -263,6 +264,22 @@
+     DSP::InitInstructionTable();
+     DSP::DSPCore core;
+     if (!core.Initialize(opts)) return 2;
++    if (const char* ucode = std::getenv("TOS_QA_RAW_DSP")) {
++        std::FILE* file = std::fopen(ucode,"rb");
++        if(!file) return 2;
++        auto& ds=core.DSPState();
++        Common::UnWriteProtectMemory(ds.iram, DSP::DSP_IRAM_BYTE_SIZE, false);
++        for(unsigned i=0;i<DSP::DSP_IRAM_SIZE;++i) {
++            int hi=std::fgetc(file),lo=std::fgetc(file);
++            if(hi<0||lo<0) break;
++            ds.iram[i]=static_cast<u16>((hi<<8)|lo);
++        }
++        std::fclose(file);
++        Common::WriteProtectMemory(ds.iram,DSP::DSP_IRAM_BYTE_SIZE,false);
++        ds.GetAnalyzer().Analyze(ds);
++        ds.pc=0x10;
++        ds.control_reg=0;
++    }
+     auto& interp = core.GetInterpreter();
+ 
+     constexpr int kChunk = 64;

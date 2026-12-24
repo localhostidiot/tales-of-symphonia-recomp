@@ -17,3 +17,7 @@ Some private build-only input tables (movie packet fingerprints/index maps, orig
 See the root README for selected benchmark averages. Preserve original clock, sound, palette and collision when conducting future experiments. Match encounter composition and battle tick windows, not just wall-time input scripts. Do not use victory-screen FPS as a substitute for battle measurements.
 
 The standalone public baseline is a starting point; this archive records later non-game source for further integration, not a guarantee of the final private build's exact reproducibility.
+
+## December 24 follow-up
+
+[Input and combat audio safeguards](updates/20261224-input-audio/README.md) records the tested follow-up, source patches, synthetic tests, and synthetic clipping verification. This remains an experimental source archive, not the original game.

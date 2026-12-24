@@ -171,6 +171,7 @@ public:
         accel_.memory.bytes = host_.aram();
         dram_[0xE1B] = 0x0E80;
         wait_ = Wait::list_length;
+        output_gain_=65536;
         host_.send_mail(0xDCD10000u, true);
     }
 
@@ -468,14 +469,35 @@ private:
     void output() {
         dma_out(0x280, next_address(), 0x280, DmaData::table);
         u32 out = next_address();
+        // Optional host-side gain-only peak guard. The guest clock, DSP voice pitch/rate,
+        // output length, reverb inputs and original DSP command/voice state are unchanged.
+        static const bool clip_guard = std::getenv("TOS_AX_CLIP_GUARD") != nullptr;
+        if (clip_guard) {
+            s64 peak=0;
+            for (int i=0;i<320;++i) {
+                const s64 value=wrap40(static_cast<s64>(hilo(dram_[i*2],dram_[i*2+1]))*65536)>>16;
+                const s64 magnitude=value<0?-value:value;
+                if (magnitude>peak) peak=magnitude;
+            }
+            const u32 needed=peak>32760 ? static_cast<u32>((s64(32760)*65536)/peak) : 65536;
+            // Immediate attack, smooth four-block release; never amplify or clip.
+            const u32 relaxed=output_gain_+(65536-output_gain_+3)/4;
+            output_gain_=needed<relaxed?needed:relaxed;
+        }
+        const auto output_sample=[&](s64 value)->u16 {
+            if (!clip_guard || output_gain_==65536) return mid40(value*65536);
+            const s64 signed_bus=wrap40(value*65536)>>16;
+            const s64 scaled=(signed_bus*output_gain_)/65536;
+            return mid40(scaled*65536);
+        };
         for (int ms = 0; ms < 5; ++ms) {
             const u16 stage = static_cast<u16>(0x400 + ms * 0x40);
             for (int i = 0; i < 32; ++i) {
                 const int k = ms * 32 + i;
                 const s64 r = hilo(dram_[0x140 + k * 2], dram_[0x140 + k * 2 + 1]);
                 const s64 l = hilo(dram_[k * 2], dram_[k * 2 + 1]);
-                dram_[stage + i * 2] = mid40(r << 16);
-                dram_[stage + i * 2 + 1] = mid40(l << 16);
+                dram_[stage + i * 2] = output_sample(r);
+                dram_[stage + i * 2 + 1] = output_sample(l);
             }
             dma_out(stage, out, 0x80, DmaData::output);
             out += 0x80;
@@ -946,6 +968,7 @@ private:
     const bool async_;
     std::mutex mutex_;
     std::condition_variable wake_, idle_;
+    u32 output_gain_=65536;
     std::thread worker_;
     std::atomic<bool> busy_{false};
     bool stop_ = false;
