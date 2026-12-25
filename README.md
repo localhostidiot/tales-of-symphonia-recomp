@@ -27,6 +27,21 @@ The source dependencies are pinned in [dependencies.json](dependencies.json); th
 
 For a GKD Ports package, place the locally built runtime, config and launcher in a game directory in Ports. Supply your own local discs, keep the save and cache directories writable, and use a single launch entry. The research launcher documents the tested GKD controller map and stock clock/thermal safeguards. It is not a ready-to-deploy public release.
 
+## December 25 hardware follow-up
+
+The existing optimized private GKD build (strict audio and palette-safe graphics) remains installed. Recent testing compared the [Gekko FIFO and draw-done update](https://github.com/Producdevity/gekko-recomp/commit/6e81142569a530707de38079bfac38932438d4fc) using the same late-game encounter, arena, enemy composition, and combat update interval (observed ticks 60–360):
+
+| Runtime | Actual game-clock speed in matched interval |
+|---|---:|
+| Original control, first/cold test | 89.17% |
+| Corrected full-update candidate | 87.66% |
+| FIFO-only candidate | 93.11% |
+| Retained original control, warmed repeat | **94.94%** |
+
+No unique-FPS measurement was synchronized to this short matched combat interval, so these percentages should not be paired with town or unrelated battle FPS values. Warmed cache effects explain the initial apparent FIFO gain. The candidate builds completed the mixed route and the corrected full candidate passed the upstream graphics regression, but neither produced a reliable speed improvement; the existing installed runtime remains unchanged. During steady snowfield movement both the original and candidate generally rendered around 30 unique FPS; transitions and heavier scenes are excluded from that statement.
+
+The historical scenario measurements below remain valid for their measured private-build intervals, not promises about all gameplay or the separately buildable public baseline. The new tests are follow-up research only; the public dependency pins and build instructions are unchanged.
+
 ## Tested performance of the optimized private build (not this baseline)
 
 The goal is **97% original-speed game clock and at least 27 unique rendered FPS simultaneously**, ideally 100% and 30 FPS. Selected measured active intervals on GKD Pixel 2:
