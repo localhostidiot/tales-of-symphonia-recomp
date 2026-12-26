@@ -1,0 +1,49 @@
+--- a/src/host/controllers.cpp
++++ b/src/host/controllers.cpp
+@@ -11,6 +11,8 @@
+ #if defined(__ELF__)
+ // sbc-port-overlay's "Face buttons" option; absent unless the port links the overlay.
+ extern "C" uint32_t spo_face_button(uint32_t) __attribute__((weak));
++extern "C" uint32_t spo_dpad_swapped() __attribute__((weak));
++extern "C" int32_t spo_input_captured() __attribute__((weak));
+ #endif
+ 
+ namespace starlet::host {
+@@ -32,14 +34,34 @@
+ Gamepad sample(SDL_GameController* controller) {
+     Gamepad pad;
+     pad.connected = true;
+-    for (unsigned i = 0; i <= unsigned(Input::dpad_right); ++i)
+-        if (SDL_GameControllerGetButton(controller, SDL_GameControllerButton(face_mapped(i)))) pad.buttons |= bit(Input(i));
++    const auto right_trigger = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
++    for (unsigned i = 0; i <= unsigned(Input::dpad_right); ++i) {
++        const auto mapped=face_mapped(i);
++        const bool pressed=mapped==22 ? right_trigger>16000 :
++            SDL_GameControllerGetButton(controller,SDL_GameControllerButton(mapped)) != 0;
++        if(pressed) pad.buttons |= bit(Input(i));
++    }
+     pad.left_x = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_LEFTX);
+     pad.left_y = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_LEFTY);
+     pad.right_x = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_RIGHTX);
+     pad.right_y = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_RIGHTY);
+     pad.left_trigger = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+-    pad.right_trigger = SDL_GameControllerGetAxis(controller, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
++    /* RG28XX has a physical hat, not an analog stick; feed its direction to the established
++       TOS Pixel2 profile, which itself suppresses either the digital bits or analog axes. */
++    const int dx=int(bool(pad.buttons & bit(Input::dpad_right)))-int(bool(pad.buttons & bit(Input::dpad_left)));
++    const int dy=int(bool(pad.buttons & bit(Input::dpad_down)))-int(bool(pad.buttons & bit(Input::dpad_up)));
++    if(dx || dy) {
++        const int magnitude=dx && dy ? 23170 : 32767;
++        pad.left_x=static_cast<std::int16_t>(dx*magnitude);
++        pad.left_y=static_cast<std::int16_t>(dy*magnitude);
++    }
++#if defined(__ELF__)
++    if(spo_dpad_swapped && spo_dpad_swapped() && (!spo_input_captured || !spo_input_captured()))
++        pad.left_trigger=pad.left_trigger>16000?0:32767;
++#endif
++    const auto mapped_trigger=face_mapped(22);
++    pad.right_trigger = mapped_trigger==22 ? right_trigger :
++        (SDL_GameControllerGetButton(controller,SDL_GameControllerButton(mapped_trigger)) ? 32767 : 0);
+     // Read each sample: SDL can remap an open controller.
+     pad.left_stick_bound = bound(controller, SDL_CONTROLLER_AXIS_LEFTX) && bound(controller, SDL_CONTROLLER_AXIS_LEFTY);
+     pad.right_stick_bound = bound(controller, SDL_CONTROLLER_AXIS_RIGHTX) && bound(controller, SDL_CONTROLLER_AXIS_RIGHTY);

@@ -1,0 +1,703 @@
+--- a/include/spo.h
++++ b/include/spo.h
+@@ -168,15 +168,19 @@
+ SPO_API spo_result spo_input_sync(uint32_t, uint32_t, const int32_t[SPO_AXIS_COUNT]);
+ SPO_API int32_t spo_menu_is_open(void);
+ SPO_API int32_t spo_input_captured(void);
+-/* The "Face buttons" option of the Overlay tab. The library makes the label-based SDL mappings it
+-   recognises positional (A at the bottom) at startup; Swapped then exchanges A with B and X with Y
+-   for this process. The overlay's own menu does not use it. */
++/* Consume a user-requested clean quit; SDL adapter posts SDL_QUIT. */
++SPO_API int32_t spo_take_quit_request(void);
++/* Legacy compatibility query: true when both face button pairs are swapped. */
+ SPO_API int32_t spo_face_buttons_swapped(void);
+-/* Maps an SDL controller button number: 0 (A) and 1 (B) exchange, 2 (X) and 3 (Y) exchange, and
+-   every other number, or any number while the option is off, comes back unchanged. The numbers
+-   are the same for SDL_GameControllerButton and SDL_GamepadButton, and the mapping is its own
+-   inverse. Any thread. */
++/* Returns the physical SDL button index associated with a game button. Remap Buttons
++   edits this one-to-one mapping; raw overlay navigation is unchanged. Any thread. */
+ SPO_API uint32_t spo_face_button(uint32_t);
++/* D-pad mode swap for native game input; overlay always uses raw directions. */
++SPO_API uint32_t spo_dpad_swapped(void);
++/* Right trigger is represented by reserved virtual SDL button 22 in the mapping API. */
++#define SPO_VIRTUAL_RIGHT_TRIGGER 22u
++/* Physical SDL event button to mapped game button (inverse of spo_face_button). */
++SPO_API uint32_t spo_remap_event_button(uint32_t);
+ SPO_API spo_result spo_frame(uint32_t, uint32_t);
+ SPO_API void spo_reset_timing(void);
+ SPO_API void spo_context_lost(void);
+--- a/src/internal.h
++++ b/src/internal.h
+@@ -4,6 +4,7 @@
+ #include "spo.h"
+ #include <stddef.h>
+ #include <stdint.h>
++#include <stdatomic.h>
+ #define SPO_BIT(i) (UINT32_C(1) << (i))
+ #define SPO_HISTORY 512
+ #define SPO_QUADS 1024
+@@ -159,10 +160,23 @@
+     int renderer_gles1;
+     const spo_sink *sink;
+     int screen_mode, routed, face_swapped;
++    atomic_uint remap;
++    atomic_uint dpad_swap;
++    uint32_t remap_draft;
++    int remap_open, remap_capture, quit_requested;
++    uint32_t dpad_swap_draft;
+     spo_hit hit;
+     int touch_down, touch_drag, touch_x, touch_y, touch_scroll;
+ } spo_context;
+ extern spo_context *spo;
++#define SPO_REMAP_COUNT 7
++#define SPO_REMAP_IDENTITY UINT32_C(0x1AC688)
++#define SPO_REMAP_R2 22u
++extern const uint32_t spo_remap_buttons[SPO_REMAP_COUNT];
++uint32_t spo_remap_get(uint32_t map, uint32_t slot);
++uint32_t spo_remap_assign(uint32_t map, uint32_t physical, uint32_t action);
++int spo_remap_valid(uint32_t map);
++void spo_remap_capture_physical(uint32_t button);
+ uint64_t spo_now(void);
+ uint64_t spo_cpu_now(void);
+ int spo_text_copy(char *, size_t, const char *);
+--- a/src/core.c
++++ b/src/core.c
+@@ -137,6 +137,9 @@
+     memcpy(&spo->config, c, c->struct_size);
+     spo_text_copy(spo->renderer_name, sizeof(spo->renderer_name), "Headless");
+     spo->cursor = 0;
++    atomic_init(&spo->remap, SPO_REMAP_IDENTITY);
++    atomic_init(&spo->dpad_swap,0);
++    spo->remap_capture = -1;
+     spo->graph_max = 33.333333;
+     spo->graph_serial = UINT64_MAX;
+     spo->overlay =
+--- a/src/input.c
++++ b/src/input.c
+@@ -36,11 +36,54 @@
+ int32_t spo_menu_is_open(void) {
+     return spo ? spo->open : 0;
+ }
++/* Maps game actions to physical buttons; immutable packed permutations prevent duplicate
++   assignments and protect readers on the input thread during an Apply. Never remap Guide,
++   D-pad or trigger axes (which implement the Pixel2 movement modifier). */
++const uint32_t spo_remap_buttons[SPO_REMAP_COUNT] = {0,1,2,3,9,10,SPO_REMAP_R2};
++uint32_t spo_remap_get(uint32_t map, uint32_t slot) { return (map >> (3 * slot)) & 7u; }
++int spo_remap_valid(uint32_t map) {
++    uint32_t seen = 0, i;
++    if (map >> 21) return 0;
++    for (i=0; i<SPO_REMAP_COUNT; ++i) seen |= 1u << spo_remap_get(map,i);
++    return seen == 127u;
++}
++uint32_t spo_remap_assign(uint32_t map, uint32_t physical, uint32_t action) {
++    if(physical >= SPO_REMAP_COUNT || action >= SPO_REMAP_COUNT) return map;
++    uint32_t old = spo_remap_get(map,physical), other;
++    for (other=0; other<SPO_REMAP_COUNT; ++other)
++        if (spo_remap_get(map,other)==action) break;
++    if (other==SPO_REMAP_COUNT) return map;
++    map &= ~((7u << (physical*3)) | (7u << (other*3)));
++    return map | (action << (physical*3)) | (old << (other*3));
++}
++uint32_t spo_dpad_swapped(void) {return spo ? atomic_load(&spo->dpad_swap) : 0;}
+ int32_t spo_face_buttons_swapped(void) {
+-    return spo ? spo->face_swapped : 0;
++    return spo && (atomic_load(&spo->remap) & 0xfffu) == 0x4c1u;
+ }
+ uint32_t spo_face_button(uint32_t button) {
+-    return spo && spo->face_swapped && button < 4 ? button ^ 1u : button;
++    uint32_t map, physical, action;
++    if (!spo) return button;
++    map=atomic_load(&spo->remap);
++    for (action=0; action<SPO_REMAP_COUNT; ++action)
++        if (spo_remap_buttons[action]==button) break;
++    if (action==SPO_REMAP_COUNT) return button;
++    for (physical=0; physical<SPO_REMAP_COUNT; ++physical)
++        if (spo_remap_get(map,physical)==action) return spo_remap_buttons[physical];
++    return button;
++}
++uint32_t spo_remap_event_button(uint32_t button) {
++    uint32_t physical, map;
++    if (!spo) return button;
++    map=atomic_load(&spo->remap);
++    for (physical=0; physical<SPO_REMAP_COUNT; ++physical)
++        if (spo_remap_buttons[physical]==button)
++            return spo_remap_buttons[spo_remap_get(map,physical)];
++    return button;
++}
++int32_t spo_take_quit_request(void) {
++    if (!spo || !spo->quit_requested) return 0;
++    spo->quit_requested = 0;
++    return 1;
+ }
+ int32_t spo_input_captured(void) {
+     return spo ? (spo->open || spo->drain) : 0;
+@@ -50,6 +93,8 @@
+     if (spo->open == open)
+         return;
+     spo->open = open;
++    spo->remap_open = 0;
++    spo->remap_capture = -1;
+     if (open) {
+         spo->tab = 0;
+         spo_menu_home();
+@@ -141,6 +186,13 @@
+             p->armed = 0;
+         p->held |= bit;
+         if (spo->open && button != SPO_GUIDE) {
++            if (spo->remap_capture >= 0) {
++                uint32_t physical = button==SPO_SOUTH?0:button==SPO_EAST?1:
++                    button==SPO_WEST?2:button==SPO_NORTH?3:button==SPO_L1?9:
++                    button==SPO_R1?10:UINT32_MAX;
++                if (physical != UINT32_MAX) spo_remap_capture_physical(physical);
++                return 1;
++            }
+             spo_menu_button(button);
+             if (button >= SPO_UP && button <= SPO_RIGHT) {
+                 p->repeat_button = button;
+@@ -178,7 +230,10 @@
+     if (!p)
+         return spo_input_captured();
+     was = spo_input_captured();
++    int32_t old = p->axis[axis];
+     p->axis[axis] = value;
++    if (spo->open && spo->remap_capture >= 0 && axis == SPO_RT && old <= 16000 && value > 16000)
++        spo_remap_capture_physical(SPO_REMAP_R2);
+     /* Sticks may rest off centre, so only movement while Guide is held cancels the tap. */
+     if (p->guide && (value - p->guide_axis[axis] >= 6554 || p->guide_axis[axis] - value >= 6554))
+         p->armed = 0;
+--- a/src/config.c
++++ b/src/config.c
+@@ -152,6 +152,22 @@
+     }
+     spo->screen_mode = get_range("screen", 0, 0, 1);
+     spo->face_swapped = (int)get_range("face_buttons", 0, 0, 1);
++    atomic_store(&spo->dpad_swap,get_range("dpad_swap",0,0,1));
++    {
++        uint32_t map = SPO_REMAP_IDENTITY;
++        int32_t saved;
++        if (spo->face_swapped) {
++            map = spo_remap_assign(map,0,1);
++            map = spo_remap_assign(map,2,3);
++        }
++        if (entry("spo","button_remap")) {
++            if (spo_ini_get("spo","button_remap",&saved) && saved >= 0 && spo_remap_valid((uint32_t)saved))
++                map = (uint32_t)saved;
++            else
++                spo->error = SPO_INVALID;
++        }
++        atomic_store(&spo->remap,map);
++    }
+     spo->fps_config_low = get_range("fps_low", 30, 1, 1000);
+     spo->fps_config_high = get_range("fps_high", 60, 1, 1000);
+     if (spo->fps_config_low >= spo->fps_config_high) {
+@@ -204,7 +220,9 @@
+         !spo_ini_put("spo", "text_opacity", (int32_t)o->text_opacity) ||
+         !spo_ini_put("spo", "graph_samples", (int32_t)o->graph_samples) ||
+         !spo_ini_put("spo", "screen", spo->screen_mode) ||
+-        !spo_ini_put("spo", "face_buttons", spo->face_swapped) ||
++        !spo_ini_put("spo", "face_buttons", spo_face_buttons_swapped()) ||
++        !spo_ini_put("spo", "button_remap", (int32_t)atomic_load(&spo->remap)) ||
++        !spo_ini_put("spo", "dpad_swap", (int32_t)atomic_load(&spo->dpad_swap)) ||
+         !spo_ini_put("spo", "fps_low", (int32_t)spo->fps_config_low) ||
+         !spo_ini_put("spo", "fps_high", (int32_t)spo->fps_config_high))
+         return 0;
+--- a/src/menu.c
++++ b/src/menu.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "internal.h"
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ static const char *const preset_names[] = {"Off", "FPS", "Basic", "Graph", "Full"};
+@@ -94,12 +95,32 @@
+     return spo->sink && spo->sink->available();
+ }
+ /* The Overlay tab ends with the Screen row, when there is one, and the Face buttons row. */
++static const char *const remap_names[SPO_REMAP_COUNT] = {"A","B","X","Y","L1","R1","R2"};
++static const char *game_name(int slot) {
++    static const char *const pixel[]={"A","B","X","Y","L","R","Z"};
++    static const char *const positional[]={"A","X","B","Y","L","Z","R"};
++    return (getenv("GCRT_PIXEL2") || getenv("TOS_PIXEL2_LABELS")) ? pixel[slot] : positional[slot];
++}
++static uint32_t remap_physical_for(uint32_t action) {
++    uint32_t i;
++    for(i=0;i<SPO_REMAP_COUNT;i++) if(spo_remap_get(spo->remap_draft,i)==action) return i;
++    return action;
++}
++void spo_remap_capture_physical(uint32_t button) {
++    uint32_t i;
++    if (spo->remap_capture < 0) return;
++    for(i=0;i<SPO_REMAP_COUNT;i++) if(spo_remap_buttons[i]==button) {
++        spo->remap_draft=spo_remap_assign(spo->remap_draft,i,(uint32_t)spo->remap_capture);
++        spo->remap_capture=-1;
++        return;
++    }
++}
+ static int face_row(void) {
+     return screen_row() ? 7 : 6;
+ }
+ int spo_menu_rows(void) {
+     if (spo->tab == 0)
+-        return face_row() + 1;
++        return spo->remap_open ? SPO_REMAP_COUNT + 4 : face_row() + 2;
+     if (spo->tab == 1)
+         return show_entries(-1, NULL);
+     if (spo->tab - 2 < (int)spo->page_count)
+@@ -115,18 +136,37 @@
+     memset(r, 0, sizeof(*r));
+     r->enabled = 1;
+     r->tone = SPO_TONE_ACCENT;
+-    if (spo->tab == 0) {
++    if (spo->tab == 0 && spo->remap_open) {
++        if (row >= 0 && row < SPO_REMAP_COUNT) {
++            snprintf(r->label,sizeof(r->label),"Game %s",game_name(row));
++            snprintf(r->value,sizeof(r->value),"%s",spo->remap_capture == row ? "Press button..." : remap_names[remap_physical_for(row)]);
++            r->kind = SPO_ROW_CHOICE;
++        } else if(row == SPO_REMAP_COUNT) {
++            snprintf(r->label,sizeof(r->label),"D-pad / Analog");
++            snprintf(r->value,sizeof(r->value),"%s",spo->dpad_swap_draft ? "Digital" : "Analog");
++            r->kind = SPO_ROW_CHOICE;
++        } else if (row > SPO_REMAP_COUNT && row < SPO_REMAP_COUNT+4) {
++            static const char *const actions[]={"Apply mapping","Reset defaults","Cancel"};
++            snprintf(r->label,sizeof(r->label),"%s",actions[row-SPO_REMAP_COUNT-1]);
++            r->kind=SPO_ROW_ACTION;
++            snprintf(r->value,sizeof(r->value),"%s","OK");
++        }
++    } else if (spo->tab == 0 && row == face_row()+1) {
++        snprintf(r->label,sizeof(r->label),"Quit Game");
++        snprintf(r->value,sizeof(r->value),"Exit");
++        r->kind=SPO_ROW_ACTION;
++    } else if (spo->tab == 0) {
+         static const char *const names[] = {
+             "Preset",       "Position",     "Size",   "Background opacity",
+-            "Text opacity", "Graph length", "Screen", "Face buttons"};
++            "Text opacity", "Graph length", "Screen", "Remap Buttons"};
+         const spo_overlay_settings *o = &spo->overlay;
+         int face = row == face_row(), screen = !face && row == 6;
+         if (row < 0 || row > face_row())
+             return;
+         snprintf(r->label, sizeof(r->label), "%s", names[face ? 7 : row]);
+-        r->kind = row < 2 || screen || face ? SPO_ROW_CHOICE : SPO_ROW_SLIDER;
++        r->kind = face ? SPO_ROW_ACTION : (row < 2 || screen ? SPO_ROW_CHOICE : SPO_ROW_SLIDER);
+         if (face)
+-            snprintf(r->value, sizeof(r->value), "%s", spo->face_swapped ? "Swapped" : "As set");
++            snprintf(r->value, sizeof(r->value), "%s", "Edit");
+         else if (screen)
+             snprintf(r->value, sizeof(r->value), "%s", spo->screen_mode ? "Game" : "Second");
+         else if (row == 0)
+@@ -189,10 +229,15 @@
+ }
+ const char *spo_menu_help(int row) {
+     spo_option *o;
++    if (spo->tab == 0 && spo->remap_open)
++        return row < SPO_REMAP_COUNT
++            ? (spo->remap_capture >= 0 ? "Press physical A/B/X/Y/L1/R1/R2. Guide cancels draft." : "A: capture button. Left/Right: select. B: cancel. Conflicts swap.")
++            : row == SPO_REMAP_COUNT ? "Default direction mode. Hold L2 for the opposite mode."
++            : row == SPO_REMAP_COUNT+1 ? "Save this game's button mapping."
++            : row == SPO_REMAP_COUNT+2 ? "Restore defaults in draft; Apply to save." : "Discard draft.";
+     if (spo->tab == 0)
+-        return row == face_row()
+-                   ? "Swapped exchanges A and B, X and Y in the game. The menu keeps its buttons."
+-                   : "";
++        return row == face_row()+1 ? "Exit game normally and return to Ports." :
++            row == face_row() ? "Edit individual game buttons; overlay controls stay unchanged." : "";
+     if (spo->tab < 2 || spo->tab - 2 >= (int)spo->page_count)
+         return "";
+     o = spo_menu_option(row);
+@@ -243,6 +288,7 @@
+     spo_menu_scroll_fit();
+ }
+ static void switch_tab(int dir) {
++    if (spo->remap_open) return;
+     int count = spo_menu_tabs();
+     spo->tab = (spo->tab + dir + count) % count;
+     spo_menu_home();
+@@ -275,6 +321,12 @@
+     spo_overlay_sync();
+     spo->dirty = 1;
+ }
++static void remap_leave(void) {
++    spo->remap_open = 0;
++    spo->remap_capture = -1;
++    spo->cursor = face_row();
++    spo_menu_scroll_fit();
++}
+ static void change(int dir, int activate) {
+     int row = spo->cursor;
+     spo_menu_row r;
+@@ -285,7 +337,33 @@
+         return;
+     if (r.kind == SPO_ROW_SLIDER && activate)
+         return;
+-    if (spo->tab == 0) {
++    if (spo->tab == 0 && spo->remap_open) {
++        if (row < SPO_REMAP_COUNT) {
++            if (activate) spo->remap_capture = row;
++            else {
++                uint32_t next = (remap_physical_for(row) + SPO_REMAP_COUNT + dir) % SPO_REMAP_COUNT;
++                spo->remap_draft = spo_remap_assign(spo->remap_draft,next,row);
++            }
++        } else if(row == SPO_REMAP_COUNT) {
++            spo->dpad_swap_draft = !spo->dpad_swap_draft;
++        } else if (activate && row == SPO_REMAP_COUNT+1) {
++            if (atomic_load(&spo->remap) != spo->remap_draft || spo_dpad_swapped() != spo->dpad_swap_draft) {
++                atomic_store(&spo->remap,spo->remap_draft);
++                atomic_store(&spo->dpad_swap,spo->dpad_swap_draft);
++                spo->dirty=1;
++                if(spo->path[0]) (void)spo_config_save();
++            }
++            remap_leave();
++        } else if (activate && row == SPO_REMAP_COUNT+2) {
++            spo->remap_draft=SPO_REMAP_IDENTITY;
++            spo->dpad_swap_draft=0;
++        } else if (activate && row == SPO_REMAP_COUNT+3) remap_leave();
++    } else if (spo->tab == 0 && row == face_row()+1) {
++        if (activate) {
++            spo->quit_requested=1;
++            spo_set_open(0);
++        }
++    } else if (spo->tab == 0) {
+         spo_overlay_settings *o = &spo->overlay;
+         if (row == 0)
+             spo_preset_set((o->preset + 5 + (uint32_t)dir) % 5);
+@@ -297,8 +375,16 @@
+             o->background_opacity = clamp_step(o->background_opacity, dir, 5, 0, 100);
+         else if (row == 4)
+             o->text_opacity = clamp_step(o->text_opacity, dir, 5, 10, 100);
+-        else if (row == face_row())
+-            spo->face_swapped = !spo->face_swapped;
++        else if (row == face_row()) {
++            if (activate) {
++                spo->remap_draft = atomic_load(&spo->remap);
++                spo->dpad_swap_draft = spo_dpad_swapped();
++                spo->remap_capture = -1;
++                spo->remap_open = 1;
++                spo_menu_home();
++            }
++            return;
++        }
+         else if (row == 6)
+             spo->screen_mode = !spo->screen_mode;
+         else
+@@ -334,7 +420,9 @@
+     }
+ }
+ void spo_menu_button(spo_button button) {
+-    if (button == SPO_EAST)
++    if (button == SPO_EAST && spo->remap_open)
++        remap_leave();
++    else if (button == SPO_EAST)
+         spo_set_open(0);
+     else if (button == SPO_L1)
+         switch_tab(-1);
+@@ -364,6 +452,7 @@
+     }
+     for (i = 0; i < h->tabs; i++)
+         if (hit(&h->tab[i], x, y)) {
++            if (spo->remap_open) return;
+             spo->tab = h->tab_index[i];
+             spo_menu_home();
+             return;
+--- a/src/sdl2.c
++++ b/src/sdl2.c
+@@ -27,17 +27,40 @@
+     for (i = 0; i < count; i++)
+         if (SDL_GameControllerGetButton(controller, (SDL_GameControllerButton)i))
+             held |= 1u << buttons[i];
+-    spo_raw_buttons = 0;
+     for (i = 0; i < SPO_AXIS_COUNT; i++)
+         values[axes[i]] = SDL_GameControllerGetAxis(controller, (SDL_GameControllerAxis)i);
++    spo_raw_buttons = 0;
+     spo_input_sync((uint32_t)id, held, values);
+ }
+ #include "screen.c"
+ void spo_map_sdl_event(union SDL_Event *event) {
+-    if (event && (event->type == SDL_CONTROLLERBUTTONDOWN || event->type == SDL_CONTROLLERBUTTONUP))
+-        event->cbutton.button = (Uint8)spo_face_button(event->cbutton.button);
++    if (!event) return;
++    if (event->type == SDL_CONTROLLERBUTTONDOWN || event->type == SDL_CONTROLLERBUTTONUP) {
++        uint32_t mapped=spo_remap_event_button(event->cbutton.button);
++        if(mapped == SPO_VIRTUAL_RIGHT_TRIGGER) {
++            SDL_ControllerButtonEvent old=event->cbutton;
++            event->caxis=(SDL_ControllerAxisEvent){0};
++            event->caxis.type=SDL_CONTROLLERAXISMOTION;
++            event->caxis.timestamp=old.timestamp;
++            event->caxis.which=old.which;
++            event->caxis.axis=SDL_CONTROLLER_AXIS_TRIGGERRIGHT;
++            event->caxis.value=old.type==SDL_CONTROLLERBUTTONDOWN ? 32767 : 0;
++        } else event->cbutton.button=(Uint8)mapped;
++    } else if(event->type==SDL_CONTROLLERAXISMOTION &&
++              event->caxis.axis==SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
++        uint32_t mapped=spo_remap_event_button(SPO_VIRTUAL_RIGHT_TRIGGER);
++        if(mapped != SPO_VIRTUAL_RIGHT_TRIGGER) {
++            SDL_ControllerAxisEvent old=event->caxis;
++            event->cbutton=(SDL_ControllerButtonEvent){0};
++            event->cbutton.type=old.value>16000 ? SDL_CONTROLLERBUTTONDOWN : SDL_CONTROLLERBUTTONUP;
++            event->cbutton.timestamp=old.timestamp;
++            event->cbutton.which=old.which;
++            event->cbutton.button=(Uint8)mapped;
++            event->cbutton.state=old.value>16000 ? SDL_PRESSED : SDL_RELEASED;
++        }
++    }
+ }
+-int32_t spo_handle_sdl_event(const union SDL_Event *event) {
++static int32_t handle_sdl_event(const union SDL_Event *event) {
+     int32_t consumed;
+     if (!event)
+         return 0;
+@@ -94,3 +117,13 @@
+         return 0;
+     }
+ }
++
++int32_t spo_handle_sdl_event(const union SDL_Event *event) {
++    int32_t consumed = handle_sdl_event(event);
++    if (spo_take_quit_request()) {
++        SDL_Event quit = {0};
++        quit.type = SDL_QUIT;
++        SDL_PushEvent(&quit);
++    }
++    return consumed;
++}
+--- a/src/sdl3.c
++++ b/src/sdl3.c
+@@ -16,5 +16,5 @@
+ void spo_map_sdl3_event(union SDL_Event *event) {
+     if (event && (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+                   event->type == SDL_EVENT_GAMEPAD_BUTTON_UP))
+-        event->gbutton.button = (Uint8)spo_face_button(event->gbutton.button);
++        event->gbutton.button = (Uint8)spo_remap_event_button(event->gbutton.button);
+ }
+--- a/shim/preload.c
++++ b/shim/preload.c
+@@ -121,7 +121,7 @@
+ }
+ /* A consumed event is dropped and the next one is read. An SDL build may route SDL_PollEvent
+    through the exported SDL_WaitEventTimeout, which reaches the hook below; only the outermost call
+-   applies "Face buttons", since the swap undoes itself when applied twice. */
++   applies the physical-to-game permutation, exactly once. */
+ EXPORT int SDL_PollEvent(SDL_Event *event) {
+     int r;
+     NEXT(poll_fn, "SDL_PollEvent");
+@@ -159,15 +159,31 @@
+    events must not see it. The overlay's own reads (spo_raw_buttons) stay raw. */
+ EXPORT Uint8 SDL_GameControllerGetButton(SDL_GameController *c, SDL_GameControllerButton b) {
+     NEXT(button_fn, "SDL_GameControllerGetButton");
+-    if (state != 1)
++    if (state != 1 || spo_raw_buttons)
+         return fn(c, b);
+     if (spo_input_captured())
+         return 0;
+-    return fn(c, spo_raw_buttons ? b : (SDL_GameControllerButton)spo_face_button((uint32_t)b));
++    uint32_t mapped=spo_face_button((uint32_t)b);
++    if(mapped==SPO_VIRTUAL_RIGHT_TRIGGER) {
++        axis_fn axis = (axis_fn)dlsym(RTLD_NEXT,"SDL_GameControllerGetAxis");
++        return axis && axis(c,SDL_CONTROLLER_AXIS_TRIGGERRIGHT)>16000;
++    }
++    return fn(c,(SDL_GameControllerButton)mapped);
+ }
+ EXPORT Sint16 SDL_GameControllerGetAxis(SDL_GameController *c, SDL_GameControllerAxis a) {
+     NEXT(axis_fn, "SDL_GameControllerGetAxis");
+-    return state == 1 && spo_input_captured() ? 0 : fn(c, a);
++    if(state != 1 || spo_raw_buttons) return fn(c,a);
++    if(spo_input_captured()) return 0;
++    if(a==SDL_CONTROLLER_AXIS_TRIGGERLEFT && spo_dpad_swapped())
++        return fn(c,a)>24000 ? 0 : 32767;
++    if(a==SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
++        uint32_t mapped=spo_face_button(SPO_VIRTUAL_RIGHT_TRIGGER);
++        if(mapped!=SPO_VIRTUAL_RIGHT_TRIGGER) {
++            button_fn button=(button_fn)dlsym(RTLD_NEXT,"SDL_GameControllerGetButton");
++            return button && button(c,(SDL_GameControllerButton)mapped) ? 32767 : 0;
++        }
++    }
++    return fn(c,a);
+ }
+ EXPORT const Uint8 *SDL_GetKeyboardState(int *count) {
+     static const Uint8 none[SDL_NUM_SCANCODES];
+--- a/tests/test_core.c
++++ b/tests/test_core.c
+@@ -554,71 +554,107 @@
+     assert(spo_config_save() == SPO_IO && spo_config_dirty());
+ }
+ static void face_buttons(void) {
+-    char path[] = "/tmp/spo-face-XXXXXX";
+-    int fd = mkstemp(path);
+-    spo_config c = config(path);
++    char path[]="/tmp/spo-remap-XXXXXX";
++    int fd=mkstemp(path);
++    spo_config c=config(path);
+     spo_menu_row row;
+     uint32_t b;
+-    assert(fd >= 0);
+-    close(fd);
+-    spo_shutdown();
+-    assert(spo_init(&c) == SPO_OK);
+-    /* Default: nothing changes, for every button number. */
++    assert(fd>=0); close(fd);
++    spo_shutdown();
++    assert(spo_init(&c)==SPO_OK);
+     assert(!spo_face_buttons_swapped());
+-    for (b = 0; b < 40; b++)
+-        assert(spo_face_button(b) == b);
+-    /* The row is the last one on the Overlay tab and takes effect at once. */
+-    assert(spo_menu_rows() == 7);
++    for(b=0;b<40;b++) assert(spo_face_button(b)==b);
++    spo_set_open(1); spo->cursor=6;
++    spo_menu_describe(6,&row);
++    assert(!strcmp(row.label,"Remap Buttons") && row.kind==SPO_ROW_ACTION);
++    spo_menu_button(SPO_SOUTH);
++    assert(spo->remap_open && spo_menu_rows()==11);
++    spo_menu_button(SPO_RIGHT); /* physical A now B, B now A */
++    assert(spo_face_button(0)==0); /* draft not live */
++    spo_menu_button(SPO_EAST);   /* cancel */
++    assert(!spo->remap_open && spo_menu_is_open());
++    assert(spo_face_button(0)==0);
++    /* Direction setting is drafted, saved only by Apply, and cancelled by B. */
++    spo_menu_button(SPO_SOUTH);
++    spo->cursor=SPO_REMAP_COUNT;
++    spo_menu_describe(SPO_REMAP_COUNT,&row);
++    assert(!strcmp(row.label,"D-pad / Analog") && !strcmp(row.value,"Analog"));
++    spo_menu_button(SPO_RIGHT);
++    assert(spo_dpad_swapped()==0);
++    spo_menu_button(SPO_EAST);
++    assert(spo_dpad_swapped()==0);
++    spo_menu_button(SPO_SOUTH);
++    spo_menu_button(SPO_RIGHT);
++    spo_menu_button(SPO_RIGHT); /* three-cycle, asymmetric inverse */
++    spo->cursor=SPO_REMAP_COUNT;
++    spo_menu_button(SPO_RIGHT);
++    spo->cursor=SPO_REMAP_COUNT+1;
++    spo_menu_button(SPO_SOUTH);
++    assert(!spo->remap_open && spo_menu_is_open());
++    assert(spo_face_button(0)==2);
++    assert(spo_dpad_swapped()==1);
++    assert(spo_remap_event_button(2)==0);
++    for(b=0;b<40;b++) assert(spo_remap_event_button(spo_face_button(b))==b);
++    for(b=0;b<40;b++) assert(spo_face_button(spo_remap_event_button(b))==b);
++    assert(spo_face_button(5)==5 && spo_face_button(11)==11 && spo_face_button(14)==14);
++    spo_menu_button(SPO_EAST);
++    assert(!spo_menu_is_open());
++    spo_shutdown();
++    assert(spo_init(&c)==SPO_OK && spo_face_button(0)==2 && spo_dpad_swapped()==1);
+     spo_set_open(1);
+-    spo->cursor = 6;
+-    spo_menu_describe(6, &row);
+-    assert(!strcmp(row.label, "Face buttons") && !strcmp(row.value, "As set") &&
+-           row.kind == SPO_ROW_CHOICE && row.enabled);
+-    assert(!strcmp(spo_menu_help(6),
+-                   "Swapped exchanges A and B, X and Y in the game. The menu keeps its buttons."));
+-    assert(!*spo_menu_help(5));
+-    spo_menu_button(SPO_RIGHT);
+-    spo_menu_describe(6, &row);
+-    assert(!strcmp(row.value, "Swapped") && spo_face_buttons_swapped() && spo->dirty);
+-    assert(spo_face_button(0) == 1 && spo_face_button(1) == 0);
+-    assert(spo_face_button(2) == 3 && spo_face_button(3) == 2);
+-    for (b = 4; b < 40; b++)
+-        assert(spo_face_button(b) == b);
+-    for (b = 0; b < 8; b++)
+-        assert(spo_face_button(spo_face_button(b)) == b);
+-    /* The menu keeps working on the buttons as the system reports them. */
++    spo->cursor=6;
++    spo_menu_button(SPO_SOUTH);
++    spo->cursor=5;
++    spo_handle_input(7,SPO_SOUTH,1);
++    spo_handle_input(7,SPO_SOUTH,0);
++    assert(spo->remap_capture==5);
++    spo_handle_axis(7,SPO_RT,32767);
++    spo_handle_axis(7,SPO_RT,0);
++    assert(spo->remap_capture<0);
++    spo->cursor=SPO_REMAP_COUNT+1;
++    spo_menu_button(SPO_SOUTH);
++    assert(spo_face_button(10)==SPO_REMAP_R2 && spo_face_button(SPO_REMAP_R2)==10);
++    assert(spo_remap_event_button(SPO_REMAP_R2)==10);
++    spo_menu_button(SPO_SOUTH);
++    spo->cursor=SPO_REMAP_COUNT+2;
++    spo_menu_button(SPO_SOUTH);
++    assert(spo_face_button(0)==2); /* reset draft only */
++    spo->cursor=SPO_REMAP_COUNT+1;
++    spo_menu_button(SPO_SOUTH);
++    for(b=0;b<40;b++) assert(spo_face_button(b)==b);
++    assert(spo_dpad_swapped()==0);
++    spo_shutdown();
++    assert(spo_init(&c)==SPO_OK && spo_face_button(2)==2 && spo_dpad_swapped()==0);
++    spo_shutdown();
++    fd=open(path,O_WRONLY|O_TRUNC);
++    assert(fd>=0);
++    const char old[]="[spo]\nface_buttons=1\n";
++    assert(write(fd,old,sizeof(old)-1)==sizeof(old)-1); close(fd);
++    assert(spo_init(&c)==SPO_OK);
++    assert(spo_face_buttons_swapped() && spo_face_button(0)==1 && spo_face_button(2)==3);
++    spo_shutdown();
++    fd=open(path,O_WRONLY|O_TRUNC); assert(fd>=0);
++    const char invalid[]="[spo]\nbutton_remap=0\n";
++    assert(write(fd,invalid,sizeof(invalid)-1)==sizeof(invalid)-1); close(fd);
++    assert(spo_init(&c)==SPO_OK && spo_last_error()==SPO_INVALID);
++    for(b=0;b<40;b++) assert(spo_face_button(b)==b);
++    spo_set_open(1);
++    spo->cursor=7;
++    spo_menu_describe(7,&row);
++    assert(!strcmp(row.label,"Quit Game") && row.kind==SPO_ROW_ACTION);
+     spo_menu_button(SPO_LEFT);
+-    assert(!spo_face_buttons_swapped());
++    assert(!spo_take_quit_request() && spo_menu_is_open());
+     spo_menu_button(SPO_SOUTH);
+-    assert(spo_face_buttons_swapped());
+-    spo_menu_button(SPO_EAST);
+-    assert(!spo_menu_is_open());
+-    /* Saved in the port's settings file and read back at the next start. */
+-    assert(spo_config_save() == SPO_OK);
+-    spo_shutdown();
+-    assert(spo_init(&c) == SPO_OK);
+-    assert(spo_face_buttons_swapped() && spo_face_button(1) == 0);
+-    spo_shutdown();
+-    {
+-        FILE *f = fopen(path, "r");
+-        char buf[4096];
+-        size_t n;
+-        assert(f);
+-        n = fread(buf, 1, sizeof(buf) - 1, f);
+-        buf[n] = 0;
+-        fclose(f);
+-        assert(strstr(buf, "face_buttons=1"));
+-    }
+-    /* Not set in a fresh file; a bad value is reported and ignored. */
+-    fd = open(path, O_WRONLY | O_TRUNC);
+-    assert(fd >= 0 && write(fd, "[spo]\nface_buttons=2\n", 21) == 21);
+-    close(fd);
+-    assert(spo_init(&c) == SPO_OK);
+-    assert(!spo_face_buttons_swapped() && spo_last_error() == SPO_INVALID);
+-    spo_shutdown();
+-    assert(!spo_face_buttons_swapped() && spo_face_button(0) == 0);
++    assert(!spo_menu_is_open() && spo_take_quit_request() && !spo_take_quit_request());
++    spo_shutdown();
+     unlink(path);
+-    assert(spo_init(&c) == SPO_OK);
++    /* Every state/assignment maintains a permutation. */
++    uint32_t state=SPO_REMAP_IDENTITY, rng=12345;
++    for(int i=0;i<100000;i++) {
++        rng=rng*1664525u+1013904223u;
++        state=spo_remap_assign(state,(rng>>16)%7,(rng>>24)%7);
++        assert(spo_remap_valid(state));
++    }
+ }
+ static void actions(void) {
+     spo_id page, id;
+@@ -1053,12 +1089,12 @@
+     spo_shutdown();
+     assert(spo_init(&c) == SPO_OK);
+     /* No sink: one tab row fewer, nothing routed. */
+-    assert(spo_menu_rows() == 7);
++    assert(spo_menu_rows() == 8);
+     memset(&fake, 0, sizeof(fake));
+     spo_sink_set(&fake_sink);
+-    assert(spo_menu_rows() == 7);
++    assert(spo_menu_rows() == 8);
+     fake.available = 1;
+-    assert(spo_menu_rows() == 8);
++    assert(spo_menu_rows() == 9);
+     /* The HUD is laid out for the second screen and handed over, not drawn here. */
+     fake.live = 1;
+     fake.width = 640;
