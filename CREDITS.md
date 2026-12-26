@@ -38,6 +38,7 @@ The following resources helped inspect formats, runtime behavior or alternative 
 - [Starlet PR #4: ARM64 AX audio mixing](https://github.com/Producdevity/starlet/pull/4)
 - [Starlet commit `3bf51cb`: shader-program sharing](https://github.com/Producdevity/starlet/commit/3bf51cb1776020136d50014ae1d70c6042f28f22) (evaluated December 25; not promoted in this private Tales build).
 - [Starlet commit `e88b8a2`: Mali render-pass lifetime and snapshot optimization](https://github.com/Producdevity/starlet/commit/e88b8a2572605581f276832807271dae6f62f925) (adapted, validated and installed December 25).
+- [Gekko FIFO and draw-done update](https://github.com/Producdevity/gekko-recomp/commit/6e81142569a530707de38079bfac38932438d4fc) (earlier December 25 hardware comparison; no reliable increase).
 - [Gekko Recomp issue #1: graphics-memory lifetime reproducer](https://github.com/Producdevity/gekko-recomp/issues/1)
 
 Port integration and testing: localhostidiot, with OpenAI Codex assistance. No endorsement or affiliation is implied.
