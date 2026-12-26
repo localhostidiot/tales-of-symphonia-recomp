@@ -15,7 +15,7 @@ The **D-pad / Analog** row follows Game Z. Analog is the default (hold L2 tempor
 Check out the exact upstream overlay revision above, then from its root:
 
     git apply /path/to/spo-button-remap-quit-dpad.patch
-    cmake -S . -B build -G Ninja -DSPO_BUILD_TESTS=ON
+    cmake -S . -B build -G Ninja -DSPO_BUILD_TESTS=ON -DSPO_BUILD_PRELOAD=ON
     cmake --build build
     ctest --test-dir build --output-on-failure
 

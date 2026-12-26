@@ -505,7 +505,7 @@
 +    if(state != 1 || spo_raw_buttons) return fn(c,a);
 +    if(spo_input_captured()) return 0;
 +    if(a==SDL_CONTROLLER_AXIS_TRIGGERLEFT && spo_dpad_swapped())
-+        return fn(c,a)>24000 ? 0 : 32767;
++        return fn(c,a)>16000 ? 0 : 32767;
 +    if(a==SDL_CONTROLLER_AXIS_TRIGGERRIGHT) {
 +        uint32_t mapped=spo_face_button(SPO_VIRTUAL_RIGHT_TRIGGER);
 +        if(mapped!=SPO_VIRTUAL_RIGHT_TRIGGER) {
