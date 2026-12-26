@@ -1,0 +1,148 @@
+--- a/src/gx/gles/direct.cpp
++++ b/src/gx/gles/direct.cpp
+@@ -898,7 +898,8 @@
+         if (vectors != latch) { latch = vectors; ++latch_revision; }
+     }
+     struct { bool valid = false; std::uint64_t bp = 0, segment = 0, frame = 0; const Program* program = nullptr;
+-             std::array<GLuint, 8> textures{}, samplers{}; std::array<std::uint64_t, 8> palettes{}; unsigned indexed_maps = 0; } last_textures;
++             std::array<GLuint, 8> textures{}, samplers{}; std::array<std::uint64_t, 8> palettes{}; unsigned indexed_maps = 0;
++             std::array<std::shared_ptr<SmallImage>,8> glyphs{}; } last_textures;
+     // Palette contents a CI texture reads, as a generation; 0 for other formats.
+     static std::uint64_t palette_generation(const State& state, const TextureDescriptor& d) {
+         const auto bytes = palette_bytes(d.format);
+@@ -910,18 +911,31 @@
+         const auto current = palette_generation(state, d);
+         return current != ~std::uint64_t{0} && current == expected;
+     }
+-    bool same_palettes(const State& state) const {
++    static bool same_glyph(const TextureDescriptor& d, MemoryReader& memory,
++                           const std::shared_ptr<SmallImage>& proof) {
++        if (!glyphs_enabled() || !glyph_shape(d)) return true;
++        if (!proof || proof->source.empty() || proof->source.size() > 4096) return false;
++        const auto n = proof->source.size();
++        const auto view = memory.view(d.address, n);
++        if (view.data && view.size == n)
++            return std::memcmp(view.data, proof->source.data(), n) == 0;
++        std::uint8_t bytes[4096];
++        return memory.copy(d.address, bytes, n) && std::memcmp(bytes, proof->source.data(), n) == 0;
++    }
++    bool same_palettes(const State& state, MemoryReader& memory) const {
+         if (!last_textures.indexed_maps) return true;
+         const auto planned = state_view(last_state.index);
+         for (unsigned remaining = last_textures.indexed_maps; remaining; remaining &= remaining - 1) {
+             const unsigned map = __builtin_ctz(remaining);
+-            if (!same_palette(state, planned.textures[map], last_textures.palettes[map])) return false;
++            if (!same_palette(state, planned.textures[map], last_textures.palettes[map]) ||
++                !same_glyph(planned.textures[map], memory, last_textures.glyphs[map])) return false;
+         }
+         return true;
+     }
+     struct { bool valid = false; std::uint64_t segment = 0, frame = 0; const Program* program = nullptr;
+              std::uint32_t state = 0; std::array<GLuint, 8> textures{}, samplers{}; bool expanded = false;
+-             std::uint32_t options = 0; std::array<std::uint64_t, 8> palettes{}; unsigned indexed_maps = 0; } batch;
++             std::uint32_t options = 0; std::array<std::uint64_t, 8> palettes{}; unsigned indexed_maps = 0;
++             std::array<std::shared_ptr<SmallImage>,8> glyphs{}; } batch;
+     std::uint32_t append_block(const void* data, std::size_t bytes, std::size_t declared) {
+         const auto offset = (uniforms.size() + uniform_alignment - 1) / uniform_alignment * uniform_alignment;
+         uniforms.resize(offset + bytes);
+@@ -1497,7 +1511,8 @@
+         const auto& last = levels.back();
+         entry.source_bytes = last.source_offset + last.source_size;
+     }
+-    GLuint texture(const State& state, unsigned map, const TextureDescriptor& d, MemoryReader& memory, TextureCmprModel cmpr) {
++    GLuint texture(const State& state, unsigned map, const TextureDescriptor& d, MemoryReader& memory, TextureCmprModel cmpr, std::shared_ptr<SmallImage>* glyph = nullptr) {
++        if (glyph) glyph->reset();
+         ++stats.texture_lookups;
+         TextureKey key;
+         key.address = d.address; key.image = d.bp_words[2];
+@@ -1672,19 +1687,23 @@
+             t.content = content(t);
+         };
+         if (entry) {
+-            if (limits.verify_textures || entry->validated != frame) {
+-                const auto generation = generation_of(*entry);
+-                const bool full = limits.verify_textures || !generation || entry->volatile_data || generation != entry->generation ||
++            if (limits.verify_textures || small || entry->validated != frame) {
++                const auto generation = small ? 0 : generation_of(*entry);
++                const bool full = small || limits.verify_textures || !generation || entry->volatile_data || generation != entry->generation ||
+                                   ((frame + (entry->key_hash & 15)) & 15) == 0;
+                 if (full) {
+                     ++stats.texture_validations;
+-                    const auto hash = content(*entry);
+-                    if (hash != entry->content) {
++                    const auto view = source(*entry);
++                    stats.texture_hash_bytes += view.size;
++                    const auto hash = hash_bytes(view.data, view.size);
++                    const bool changed = hash != entry->content || (small && entry->small &&
++                        (entry->small->source.size() != view.size || std::memcmp(entry->small->source.data(), view.data, view.size) != 0));
++                    if (changed) {
+                         ++stats.texture_mutations;
+                         if (generation && generation == entry->generation) entry->volatile_data = true;
+                         if (!update_rows(*entry, hash)) decode(*entry);
+                     }
+-                    entry->generation = generation_of(*entry);
++                    entry->generation = small ? 0 : generation_of(*entry);
+                 }
+                 entry->validated = frame;
+             }
+@@ -1692,13 +1711,14 @@
+             auto created = std::make_unique<Texture>();
+             created->key = key; created->key_hash = key_hash;
+             decode(*created);
+-            created->generation = generation_of(*created);
++            created->generation = small ? 0 : generation_of(*created);
+             created->validated = frame;
+             entry = created.get();
+             textures.push_back(std::move(created));
+             texture_index.emplace(key_hash, entry);
+         }
+         entry->used = ++sequence; entry->segment = segment;
++        if (glyph && small) *glyph = entry->small;
+         const auto name = composing.empty() ? entry->name : compose(entry->name, entry->content, d);
+         evict_textures();
+         return name;
+@@ -3162,7 +3182,8 @@
+         if (bindings_current) {
+             for (unsigned remaining = batch.indexed_maps; remaining; remaining &= remaining - 1) {
+                 const unsigned map = __builtin_ctz(remaining);
+-                if (!same_palette(state, planned.textures[map], batch.palettes[map])) {
++                if (!same_palette(state, planned.textures[map], batch.palettes[map]) ||
++                    !same_glyph(planned.textures[map], memory, batch.glyphs[map])) {
+                     bindings_current = false;
+                     break;
+                 }
+@@ -3171,9 +3192,10 @@
+         if (!bindings_current) {
+             std::array<GLuint, 8> names{}, samplers_used{};
+             std::array<std::uint64_t, 8> palettes{};
++            std::array<std::shared_ptr<SmallImage>,8> glyphs{};
+             unsigned indexed_maps = 0;
+             for (unsigned map = 0; map < 8; ++map) if (p->plan->maps & (1u << map)) {
+-                names[map] = texture(state, map, planned.textures[map], memory, cmpr);
++                names[map] = texture(state, map, planned.textures[map], memory, cmpr, &glyphs[map]);
+                 samplers_used[map] = sampler(planned.textures[map].sampler);
+                 if (palette_bytes(planned.textures[map].format)) {
+                     indexed_maps |= 1u << map;
+@@ -3181,7 +3203,7 @@
+                 }
+             }
+             batch = {true, segment, frame, p, planned_index, names, samplers_used, expanded,
+-                     batched_zero_alpha_exact(*p->plan, planned.raster_state) ? batched_zero_alpha : 0u, palettes, indexed_maps};
++                     batched_zero_alpha_exact(*p->plan, planned.raster_state) ? batched_zero_alpha : 0u, palettes, indexed_maps, std::move(glyphs)};
+         }
+         // Batched programs read no position or normal matrix, and only the material lanes of
+         // channels with a register material: blocks that differ elsewhere are shared.
+@@ -3362,10 +3384,10 @@
+         }
+         const auto planned = state_view(last_state.index);
+         if (limits.verify_textures || !(last_textures.valid && last_textures.bp == state.bp_revision() &&
+-              last_textures.segment == segment && last_textures.frame == frame && last_textures.program == &p && same_palettes(state))) {
+-            last_textures.textures.fill(0); last_textures.samplers.fill(0); last_textures.indexed_maps = 0;
++              last_textures.segment == segment && last_textures.frame == frame && last_textures.program == &p && same_palettes(state, memory))) {
++            last_textures.textures.fill(0); last_textures.samplers.fill(0); last_textures.glyphs.fill(nullptr); last_textures.indexed_maps = 0;
+             for (unsigned map = 0; map < 8; ++map) if (p.plan->maps & (1u << map)) {
+-                last_textures.textures[map] = texture(state, map, planned.textures[map], memory, cmpr);
++                last_textures.textures[map] = texture(state, map, planned.textures[map], memory, cmpr, &last_textures.glyphs[map]);
+                 last_textures.samplers[map] = sampler(planned.textures[map].sampler);
+                 if (palette_bytes(planned.textures[map].format)) {
+                     last_textures.indexed_maps |= 1u << map;

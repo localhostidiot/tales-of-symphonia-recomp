@@ -23,3 +23,9 @@ The standalone public baseline is a starting point; this archive records later n
 [Input and combat audio safeguards](updates/20261224-input-audio/README.md) records the tested follow-up, source patches, synthetic tests, and synthetic clipping verification. This remains an experimental source archive, not the original game.
 
 [Transition recovery, repeated disc switching and memory-card retry](updates/20261224-transition-recovery/README.md) documents the latest validated patches and regression tests.
+
+## December 25 follow-up
+
+[Upstream shader-program sharing evaluation](updates/20261225-starlet-program-sharing/README.md) records the actual GKD control/candidate results and why the existing private release was retained. The experiment is not integrated into the public baseline.
+
+[Upstream Mali render-pass lifetime backport](updates/20261225-starlet-mali-renderpass/README.md) records the adopted source patch, exact source prerequisites, regression tests and matched real-device combat improvement. The public build baseline is still distinct.

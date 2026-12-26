@@ -1,0 +1,1084 @@
+--- a/include/starlet/gx/gles/direct.hpp
++++ b/include/starlet/gx/gles/direct.hpp
+@@ -15,6 +15,7 @@
+ #include <vector>
+ 
+ namespace starlet::gx {
++namespace gl { class RenderPass; }
+ 
+ struct GlesDirectLimits {
+     // Decoded textures kept for later frames. Those drawn in this frame or the previous one stay
+@@ -209,6 +210,7 @@
+         // The EFB color texture alone: segments that never read or write depth render
+         // here, so tilers neither load nor store the depth buffer for them.
+         unsigned color_framebuffer = 0;
++        gl::RenderPass* pass = nullptr;
+         // Converts the EFB backing to the requested pixel format; true if GL state changed.
+         std::function<bool(bool rgba6)> format;
+         // Writes a resident copy's exact bytes to its destination memory, outside its
+--- a/include/starlet/gx/gles/renderer.hpp
++++ b/include/starlet/gx/gles/renderer.hpp
+@@ -204,6 +204,7 @@
+     // RGBA8 rows from the lower-left.
+     std::vector<std::uint8_t> readback();
+     GlesStats stats() const;
++    std::array<std::uint64_t, 2> pass_counts() const;
+     // A GL failure made the renderer unusable; draws rejected before submission do not.
+     bool failed() const;
+     // Owner thread; starts the direct path, and so its program builder, if no draw has yet.
+--- a/src/gx/gles/direct.cpp
++++ b/src/gx/gles/direct.cpp
+@@ -1,3 +1,4 @@
++#include "pass.hpp"
+ #include "starlet/gx/sync_stats.hpp"
+ #include "starlet/gx/gles/direct.hpp"
+ #include "starlet/gx/gles/program_builder.hpp"
+@@ -633,6 +634,8 @@
+     GlesDirectLimits limits;
+     FramebufferFetch fetch;
+     Target target;
++    gl::RenderPass own_pass;
++    gl::RenderPass& pass = target.pass ? *target.pass : own_pass;
+     GlesDirectStats stats;
+     std::vector<std::unique_ptr<Program>> programs;
+     // GL thread.
+@@ -2004,18 +2007,18 @@
+     // GL thread: rows [first, first + count) of source's colour, width texels wide, into the same
+     // rows of destination. A blit is queued GPU work; glCopyTexSubImage2D waits on Mali's vendor
+     // driver for the GPU to finish the source's pass. Bindings and the scissor test are restored.
+-    static void blit_rows(GLuint source, GLuint destination, unsigned width, unsigned first, unsigned count) {
++    void blit_rows(GLuint source, GLuint destination, unsigned width, unsigned first, unsigned count) {
+         GLint read = 0, draw = 0;
+         glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+         glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+         const GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+         glDisable(GL_SCISSOR_TEST);
+-        glBindFramebuffer(GL_READ_FRAMEBUFFER, source);
+-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, destination);
++        pass.bind(GL_READ_FRAMEBUFFER, source);
++        pass.bind(GL_DRAW_FRAMEBUFFER, destination);
+         glBlitFramebuffer(0, GLint(first), GLint(width), GLint(first + count), 0, GLint(first), GLint(width), GLint(first + count),
+-                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+-        glBindFramebuffer(GL_READ_FRAMEBUFFER, GLuint(read));
+-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLuint(draw));
++                          GL_COLOR_BUFFER_BIT, GL_NEAREST); pass.drawn();
++        pass.bind(GL_READ_FRAMEBUFFER, GLuint(read));
++        pass.bind(GL_DRAW_FRAMEBUFFER, GLuint(draw));
+         if (scissor) glEnable(GL_SCISSOR_TEST);
+     }
+     // Copies the resident copy's rows and columns below width and height into a texture of
+@@ -2134,16 +2137,16 @@
+             glDisable(GL_SCISSOR_TEST); glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST);
+             glDisable(GL_CULL_FACE); glDisable(GL_DITHER);
+             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+-            glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++            pass.bind(GL_FRAMEBUFFER, framebuffer);
+             glViewport(0, 0, width, height);
+             const GLenum output = GL_COLOR_ATTACHMENT0;
+             glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &output);
+             glUseProgram(palette_program);
+             glUniform1f(palette_scale, scale);
+             glBindVertexArray(0);
+-            glDrawArrays(GL_TRIANGLES, 0, 3);
+-            glBindFramebuffer(GL_READ_FRAMEBUFFER, GLuint(read));
+-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLuint(draw));
++            pass.draw_full_viewport();
++            pass.bind(GL_READ_FRAMEBUFFER, GLuint(read));
++            pass.bind(GL_DRAW_FRAMEBUFFER, GLuint(draw));
+             gl_check("resident copy palette lookup");
+         });
+         ++stats.resident_palettes;
+@@ -2208,7 +2211,7 @@
+             glDisable(GL_SCISSOR_TEST); glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_STENCIL_TEST);
+             glDisable(GL_CULL_FACE); glDisable(GL_DITHER);
+             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+-            glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++            pass.bind(GL_FRAMEBUFFER, framebuffer);
+             glViewport(0, 0, width, height);
+             const GLenum output = GL_COLOR_ATTACHMENT0;
+             glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &output);
+@@ -2219,11 +2222,11 @@
+                 glBindTexture(GL_TEXTURE_2D, part.texture);
+                 glUniform2i(compose_offset, part.left, part.top);
+                 glScissor(part.box[0], part.box[1], part.box[2], part.box[3]);
+-                glDrawArrays(GL_TRIANGLES, 0, 3);
++                pass.draw_full_viewport();
+             }
+             glDisable(GL_SCISSOR_TEST);
+-            glBindFramebuffer(GL_READ_FRAMEBUFFER, GLuint(read));
+-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLuint(draw));
++            pass.bind(GL_READ_FRAMEBUFFER, GLuint(read));
++            pass.bind(GL_DRAW_FRAMEBUFFER, GLuint(draw));
+             gl_check("resident copy composition");
+         });
+         return t.texture;
+@@ -2328,13 +2331,13 @@
+             }
+         if (!texture) {
+             texture = take(Kind::texture); framebuffer = take(Kind::framebuffer);
+-            pending.push_back([texture, framebuffer, width, height] {
++            pending.push_back([this, texture, framebuffer, width, height] {
+                 sync_stats::Task timed("seg: copy target");
+                 glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, texture);
+                 glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
+                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+-                glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++                pass.bind(GL_FRAMEBUFFER, framebuffer);
+                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+                 if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                     throw std::runtime_error("resident texture-copy framebuffer is incomplete");
+@@ -3544,8 +3547,11 @@
+     // tile: the framebuffer of the strip tile being drawn, or 0.
+     void fixed_state(bool depth, GLuint tile) {
+         gl.valid = false;
+-        efb_framebuffer = tile ? tile : depth || !target.color_framebuffer ? target.framebuffer : target.color_framebuffer;
+-        glBindFramebuffer(GL_FRAMEBUFFER, efb_framebuffer);
++        // Leaving an open pass makes a tiler store and load the whole EFB.
++        const bool stays_in_pass = !tile && !depth && target.color_framebuffer && pass.open(target.framebuffer);
++        if (stays_in_pass) pass.count(pass.switches_avoided);
++        efb_framebuffer = tile ? tile : depth || stays_in_pass || !target.color_framebuffer ? target.framebuffer : target.color_framebuffer;
++        pass.bind(GL_FRAMEBUFFER, efb_framebuffer);
+         gl.strip = tile != 0;
+         glBindVertexArray(vao);
+         glDisable(GL_DITHER); glDisable(GL_STENCIL_TEST); glDisable(GL_RASTERIZER_DISCARD);
+@@ -3580,7 +3586,7 @@
+         if (gl.strip != strip) {
+             if (strip && !target.strip_framebuffer) throw std::runtime_error("direct renderer has no EFB strip target");
+             if (strip && target.strip_clears && target.strip_clears()) fresh = true;
+-            else glBindFramebuffer(GL_FRAMEBUFFER, strip ? target.strip_framebuffer : efb_framebuffer);
++            else pass.bind(GL_FRAMEBUFFER, strip ? target.strip_framebuffer : efb_framebuffer);
+             gl.strip = strip;
+         }
+         const auto& viewport = lower ? r.strip_viewport : r.viewport;
+@@ -3886,7 +3892,7 @@
+                                   static_cast<GLsizeiptr>(r.instances) * transform_instance_rows * 16);
+             const auto& entry = states[r.state];
+             const DrawStateView s(seg.raster_states[entry.raster], *entry.textures, entry.tev);
+-            if (!raster_current || lower != lower_current || (state != r.state && (r.raster_changed || !in_order))) apply_raster(s, lower);
++            if (!raster_current || lower != lower_current || (state != r.state && (r.raster_changed || !in_order))) { apply_raster(s, lower); pass.drawn(); }
+             state = r.state; raster_current = true; lower_current = lower;
+             apply_uniforms(*r.program, s, r.program->uniform_chain_valid ? r.uniform_changes : 0xffff);
+             r.program->uniform_chain_valid = true;
+@@ -3952,7 +3958,7 @@
+         }
+         for (unsigned map = 0; map < 8; ++map) glBindSampler(map, 0);
+         glBindVertexArray(0);
+-        if (gl.strip) { glBindFramebuffer(GL_FRAMEBUFFER, efb_framebuffer); gl.strip = false; }
++        if (gl.strip) { pass.bind(GL_FRAMEBUFFER, efb_framebuffer); gl.strip = false; }
+         tile_offset = 0;
+         gl_check("direct GX segment");
+         ++stats.segments;
+--- a/src/gx/gles/renderer.cpp
++++ b/src/gx/gles/renderer.cpp
+@@ -1,3 +1,4 @@
++#include "pass.hpp"
+ #include "starlet/gx/gles/renderer.hpp"
+ #include "starlet/gx/efb_format.hpp"
+ #include "starlet/gx/sync_stats.hpp"
+@@ -422,6 +423,7 @@
+     // attachments instead of a pass of its own: [0] the EFB's, [1] an offscreen pass's.
+     std::vector<EfbClear> waiting_clears[2];
+     bool offscreen_attached = false;
++    gl::RenderPass render_pass;
+     void settle_clear() {
+         auto& waiting = waiting_clears[offscreen_attached];
+         if (waiting.empty()) return;
+@@ -445,7 +447,7 @@
+     }
+     GlesDirect::TilePlace place_tile(const GlesDirect::StripTile& t) {
+         if (!tile_framebuffer) {
+-            glGenFramebuffers(1, &tile_framebuffer); glBindFramebuffer(GL_FRAMEBUFFER, tile_framebuffer);
++            glGenFramebuffers(1, &tile_framebuffer); render_pass.bind(GL_FRAMEBUFFER, tile_framebuffer);
+             glActiveTexture(GL_TEXTURE0);
+             glGenTextures(1, &tile_color); glBindTexture(GL_TEXTURE_2D, tile_color);
+             glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, efb_width, efb_strip_height);
+@@ -462,7 +464,7 @@
+         if (tile_column + 1 + t.rectangle.width > efb_width) { render_tile_copies(); settle_strip(); }
+         if (tiles.empty() && tile_copies.empty()) {
+             tile_column = 0;
+-            glBindFramebuffer(GL_FRAMEBUFFER, tile_framebuffer);
++            render_pass.bind(GL_FRAMEBUFFER, tile_framebuffer);
+             const GLenum attachments[] = {GL_COLOR_ATTACHMENT0, GL_DEPTH_ATTACHMENT};
+             glInvalidateFramebuffer(GL_FRAMEBUFFER, 2, attachments);
+         }
+@@ -488,7 +490,7 @@
+             tile_shift = glGetUniformLocation(tile_program, "uShift");
+         }
+         fullscreen_state();
+-        glBindFramebuffer(GL_FRAMEBUFFER, strip_framebuffer);
++        render_pass.bind(GL_FRAMEBUFFER, strip_framebuffer);
+         glBindVertexArray(vao);
+         glUseProgram(tile_program);
+         glActiveTexture(GL_TEXTURE0); glBindSampler(0, 0); glBindTexture(GL_TEXTURE_2D, tile_color);
+@@ -496,14 +498,14 @@
+             const auto& r = t.rectangle;
+             glViewport(r.x, r.y, r.width, r.height);
+             glUniform1i(tile_shift, t.x - r.x);
+-            glDrawArrays(GL_TRIANGLES, 0, 3);
+-        }
+-        glBindFramebuffer(GL_READ_FRAMEBUFFER, tile_framebuffer);
++            render_pass.draw_full_viewport();
++        }
++        render_pass.bind(GL_READ_FRAMEBUFFER, tile_framebuffer);
+         for (const auto& t : tiles) if (t.depth) {
+             const auto& r = t.rectangle;
+-            glBlitFramebuffer(t.x, r.y, t.x + r.width, r.y + r.height, r.x, r.y, r.x + r.width, r.y + r.height, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+-        }
+-        glBindFramebuffer(GL_FRAMEBUFFER, strip_framebuffer);
++            glBlitFramebuffer(t.x, r.y, t.x + r.width, r.y + r.height, r.x, r.y, r.x + r.width, r.y + r.height, GL_DEPTH_BUFFER_BIT, GL_NEAREST); render_pass.drawn();
++        }
++        render_pass.bind(GL_FRAMEBUFFER, strip_framebuffer);
+         glEnable(GL_SCISSOR_TEST);
+         tiles.clear();
+         gl_check("EFB strip tiles");
+@@ -517,7 +519,7 @@
+     }
+     void settle_strip_clears() {
+         if (strip_clears.empty()) return;
+-        glBindFramebuffer(GL_FRAMEBUFFER, strip_framebuffer);
++        render_pass.bind(GL_FRAMEBUFFER, strip_framebuffer);
+         fullscreen_state();
+         glEnable(GL_SCISSOR_TEST); glDisable(GL_DITHER);
+         for (const auto& c : strip_clears) {
+@@ -526,8 +528,8 @@
+             glColorMask(c.color_write, c.color_write, c.color_write, c.alpha_write); glDepthMask(c.depth_write);
+             const auto& t = c.tile[0];
+             glClearColor(t[0] / 255.0f, t[1] / 255.0f, t[2] / 255.0f, t[3] / 255.0f); glClearDepthf(c.depth / 16777215.0f);
+-            if (!masks_channels(c, c.alpha_write)) { glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT); continue; }
+-            if (c.depth_write) glClear(GL_DEPTH_BUFFER_BIT);
++            if (!masks_channels(c, c.alpha_write)) { render_pass.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT); continue; }
++            if (c.depth_write) render_pass.clear(GL_DEPTH_BUFFER_BIT);
+             glViewport(0, 0, efb_width / divisor, efb_strip_height / divisor);
+             draw_clear(c.tile);
+         }
+@@ -736,7 +738,7 @@
+         glViewport(0, w.row, w.width, w.height);
+         glUniform2i(pack_origin, 0, w.row);
+         glBindTexture(GL_TEXTURE_2D, w.texture);
+-        glDrawArrays(GL_TRIANGLES, 0, 3);
++        render_pass.draw_full_viewport();
+     }
+     void begin_packing(const PackTarget& target) {
+         if (!pack_program) {
+@@ -760,7 +762,7 @@
+             pack_origin = glGetUniformLocation(pack_program, "uOrigin");
+         }
+         fullscreen_state();
+-        glBindFramebuffer(GL_FRAMEBUFFER, target.framebuffer);
++        render_pass.bind(GL_FRAMEBUFFER, target.framebuffer);
+         glBindVertexArray(vao);
+         glUseProgram(pack_program);
+         glActiveTexture(GL_TEXTURE0);
+@@ -772,7 +774,7 @@
+         glActiveTexture(GL_TEXTURE0);
+         glGenTextures(1, &t.texture); glBindTexture(GL_TEXTURE_2D, t.texture);
+         glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, width, height);
+-        glGenFramebuffers(1, &t.framebuffer); glBindFramebuffer(GL_FRAMEBUFFER, t.framebuffer);
++        glGenFramebuffers(1, &t.framebuffer); render_pass.bind(GL_FRAMEBUFFER, t.framebuffer);
+         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.texture, 0);
+         if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+             throw std::runtime_error("write-back packing framebuffer is incomplete");
+@@ -839,13 +841,13 @@
+             store_texels(texture, r->pack, 0, 0, r->width, r->height, 0, r->width);
+         } else {
+             glBindBuffer(GL_PIXEL_PACK_BUFFER, r->pack);
+-            glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
++            render_pass.bind(GL_READ_FRAMEBUFFER, framebuffer);
+             glPixelStorei(GL_PACK_ALIGNMENT, 1); glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+             glPixelStorei(GL_PACK_SKIP_ROWS, 0); glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+             glReadPixels(0, 0, r->width, r->height, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+             glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+         }
+-        glBindFramebuffer(GL_FRAMEBUFFER, this->framebuffer);
++        render_pass.bind(GL_FRAMEBUFFER, this->framebuffer);
+         r->fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+         if (!r->fence) throw std::runtime_error("write-back fence allocation failed");
+         fenced_readbacks.push_back(r);
+@@ -862,6 +864,7 @@
+             const bool forced = r.write_backs.front()->sequence <= through;
+             const bool flushing = forced || (flush && !r.flushed);
+             const GLbitfield flags = flushing ? GL_SYNC_FLUSH_COMMANDS_BIT : 0;
++            if (flags) render_pass.end();
+             const bool done = forced ? retired(r.fence, flags, "texture-copy write-back") : signalled(glClientWaitSync(r.fence, flags, 0));
+             // One flush submits every fence made before it.
+             if (flushing) for (const auto& f : fenced_readbacks) f->flushed = true;
+@@ -903,6 +906,7 @@
+             const bool forced = int(it->index) == wait;
+             const bool flush_now = forced || (flush && it == pending_reads.begin());
+             const GLbitfield flags = flush_now ? GL_SYNC_FLUSH_COMMANDS_BIT : 0;
++            if (flags) render_pass.end();
+             const bool done = forced ? retired(d.ready, flags, "EFB snapshot readback") : signalled(glClientWaitSync(d.ready, flags, 0));
+             if (!done) {
+                 if (forced) throw std::runtime_error("EFB snapshot readback did not retire");
+@@ -1016,7 +1020,7 @@
+         const auto lock = presented_frame();
+         frame.written = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+         if (!frame.written) throw std::runtime_error("GLES presentation fence allocation failed");
+-        glFlush();
++        glFlush(); render_pass.end();
+         gl_check("presentation hand-over");
+         p.frame = frame; p.shown = frame.texture; p.busy = true;
+         p.changed.notify_all();
+@@ -1301,12 +1305,12 @@
+         if (direct) return;
+         auto& g = *this;
+         if (!color_framebuffer) execute([&g] {
+-            glGenFramebuffers(1, &g.color_framebuffer); glBindFramebuffer(GL_FRAMEBUFFER, g.color_framebuffer);
++            glGenFramebuffers(1, &g.color_framebuffer); g.render_pass.bind(GL_FRAMEBUFFER, g.color_framebuffer);
+             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g.color, 0);
+             if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                 throw std::runtime_error("EFB color-only framebuffer is incomplete");
+         }, true);
+-        direct = std::make_unique<GlesDirect>(limits.direct, fetch, GlesDirect::Target{framebuffer, color_framebuffer, [&g](bool rgba6) {
++        direct = std::make_unique<GlesDirect>(limits.direct, fetch, GlesDirect::Target{framebuffer, color_framebuffer, &render_pass, [&g](bool rgba6) {
+             if (rgba6 == g.rgba6) return false;
+             g.reinterpret_format(rgba6); return true;
+         }, [&g](const GlesResidentCopy& copy) { sync_stats::Context ctx(sync_stats::context("materialize")); g.flush_copies(); g.execute([&g, &copy] { g.materialize(copy); }, true); },
+@@ -1363,7 +1367,7 @@
+         GLint draw_buffers = 0, attachments = 0;
+         glGetIntegerv(GL_MAX_DRAW_BUFFERS, &draw_buffers); glGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &attachments);
+         draw_targets = unsigned(std::clamp(std::min(draw_buffers, attachments), GLint(merged_targets), GLint(strip_targets)));
+-        glGenFramebuffers(1, &framebuffer); glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++        glGenFramebuffers(1, &framebuffer); render_pass.bind(GL_FRAMEBUFFER, framebuffer);
+         glGenTextures(1, &color); glBindTexture(GL_TEXTURE_2D, color);
+         glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, render_width, render_height);
+         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+@@ -1379,7 +1383,7 @@
+             throw std::runtime_error("GX RGBA8/D24 EFB allocation failed");
+         // A frame of all 528 rows leaves no strip.
+         if (efb_strip_height) {
+-            glGenFramebuffers(1, &strip_framebuffer); glBindFramebuffer(GL_FRAMEBUFFER, strip_framebuffer);
++            glGenFramebuffers(1, &strip_framebuffer); render_pass.bind(GL_FRAMEBUFFER, strip_framebuffer);
+             glGenTextures(1, &strip_color); glBindTexture(GL_TEXTURE_2D, strip_color);
+             glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, render_width, render_strip_height);
+             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, strip_color, 0);
+@@ -1388,9 +1392,9 @@
+             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, strip_depth, 0);
+             if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                 throw std::runtime_error("EFB strip allocation failed");
+-            glClearColor(0, 0, 0, 1); glClearDepthf(1); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+-        }
+-        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++            glClearColor(0, 0, 0, 1); glClearDepthf(1); render_pass.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++        }
++        render_pass.bind(GL_FRAMEBUFFER, framebuffer);
+         glGenVertexArrays(1, &vao); glBindVertexArray(vao);
+         glGenBuffers(1, &vbo); glBindBuffer(GL_ARRAY_BUFFER, vbo);
+         auto attribute = [](unsigned location, int count, GLenum type, bool normalized, std::size_t offset) {
+@@ -1506,14 +1510,14 @@
+     // Whether a clear writes some channels and must keep others. RGB8 clears to the opaque alpha the EFB has.
+     static bool masks_channels(const EfbClear& c, bool alpha_write) { return c.color_write ? c.rgba6 && !alpha_write : alpha_write; }
+     void attach_color() {
+-        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++        render_pass.bind(GL_FRAMEBUFFER, framebuffer); render_pass.end();
+         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+         if (!color_framebuffer) return;
+-        glBindFramebuffer(GL_FRAMEBUFFER, color_framebuffer);
++        render_pass.bind(GL_FRAMEBUFFER, color_framebuffer);
+         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+     }
+     void attach_depth() {
+-        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++        render_pass.bind(GL_FRAMEBUFFER, framebuffer); render_pass.end();
+         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
+     }
+     void swap_offscreen() {
+@@ -1564,7 +1568,7 @@
+         glUniform4i(store_source, x, y, width, stride);
+         glActiveTexture(GL_TEXTURE0); glBindSampler(0, 0); glBindTexture(GL_TEXTURE_2D, texture);
+         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, buffer);
+-        glDispatchCompute(GLuint(width + 63) / 64, GLuint(height), 1);
++        glDispatchCompute(GLuint(width + 63) / 64, GLuint(height), 1); render_pass.end();
+         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
+         glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+     }
+@@ -1606,7 +1610,7 @@
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+         glGenFramebuffers(1, &copy_framebuffer);
+-        glBindFramebuffer(GL_FRAMEBUFFER, copy_framebuffer);
++        render_pass.bind(GL_FRAMEBUFFER, copy_framebuffer);
+         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, copy_texture, 0);
+         if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+             throw std::runtime_error("native display-copy framebuffer is incomplete");
+@@ -1645,10 +1649,10 @@
+             format_source = glGetUniformLocation(format_program,"uFromRgba6");
+         }
+         fullscreen_state();
+-        glBindFramebuffer(GL_READ_FRAMEBUFFER,framebuffer);
+-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER,copy_framebuffer);
+-        glBlitFramebuffer(0,0,render_width,render_height,0,0,render_width,render_height,GL_COLOR_BUFFER_BIT,GL_NEAREST);
+-        glBindFramebuffer(GL_FRAMEBUFFER,framebuffer);
++        render_pass.bind(GL_READ_FRAMEBUFFER,framebuffer);
++        render_pass.bind(GL_DRAW_FRAMEBUFFER,copy_framebuffer);
++        glBlitFramebuffer(0,0,render_width,render_height,0,0,render_width,render_height,GL_COLOR_BUFFER_BIT,GL_NEAREST); render_pass.drawn();
++        render_pass.bind(GL_FRAMEBUFFER,framebuffer);
+         glViewport(0,0,render_width,render_height);
+         glBindVertexArray(vao);
+         glUseProgram(format_program);
+@@ -1656,7 +1660,7 @@
+         glActiveTexture(GL_TEXTURE0);
+         glBindSampler(0,0);
+         glBindTexture(GL_TEXTURE_2D,copy_texture);
+-        glDrawArrays(GL_TRIANGLES,0,3);
++        render_pass.draw_full_viewport();
+         gl_check("EFB format reinterpretation");
+         rgba6 = target_rgba6;
+     }
+@@ -1863,8 +1867,8 @@
+         if (!p.depth && c.depth_write) attachments[count++] = GL_DEPTH_ATTACHMENT;
+         if (p.depth && c.color_write && c.alpha_write) attachments[count++] = GL_COLOR_ATTACHMENT0;
+         if (!count) return;
+-        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+-        glInvalidateFramebuffer(GL_FRAMEBUFFER, count, attachments);
++        render_pass.bind(GL_FRAMEBUFFER, framebuffer);
++        glInvalidateFramebuffer(GL_FRAMEBUFFER, count, attachments); render_pass.end();
+         ++stats.invalidations;
+     }
+     // Fast copies other than luminance are blits: the EFB colour already holds the texel the
+@@ -1936,7 +1940,7 @@
+     // Attaches the targets to the merge framebuffer, which is left bound.
+     void attach_merged(const GlesDirect::ResidentTarget* targets, unsigned count) {
+         if (!merge_framebuffer) glGenFramebuffers(1, &merge_framebuffer);
+-        glBindFramebuffer(GL_FRAMEBUFFER, merge_framebuffer);
++        render_pass.bind(GL_FRAMEBUFFER, merge_framebuffer);
+         GLenum buffers[strip_targets];
+         for (unsigned i = 0; i < count; ++i) {
+             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, targets[i].texture, 0);
+@@ -1948,13 +1952,13 @@
+     }
+     // Detaches them, so retired targets are not kept alive.
+     void detach_merged(unsigned count) {
+-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, merge_framebuffer);
++        render_pass.bind(GL_DRAW_FRAMEBUFFER, merge_framebuffer);
+         for (unsigned i = 0; i < count; ++i) glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, 0, 0);
+     }
+     // Blits a rectangle of the bound EFB target, its rows from the bottom, to the bound draw framebuffer.
+-    void blit_efb(const RasterRect& rectangle, int x0, int y0, int x1, int y1, GLenum filter) const {
++    void blit_efb(const RasterRect& rectangle, int x0, int y0, int x1, int y1, GLenum filter) {
+         const auto r = divide_rect(rectangle, divisor);
+-        glBlitFramebuffer(r.x, r.y, r.x + r.width, r.y + r.height, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, filter);
++        glBlitFramebuffer(r.x, r.y, r.x + r.width, r.y + r.height, x0, y0, x1, y1, GL_COLOR_BUFFER_BIT, filter); render_pass.drawn();
+     }
+     // A copied texel after its copy format's encoding and decoding, for FORMAT, RGBA6 and LUMINANCE.
+     static constexpr const char* decode_copy = R"GLSL(int e4(int v){return v*17;}
+@@ -2060,21 +2064,21 @@
+             glActiveTexture(GL_TEXTURE0);
+             for (unsigned i = 0; i < count; ++i) set_copy_swizzle(plans[i], targets[i].texture);
+             const int top = p.strip ? EfbLayout::rows : efb_height;
+-            glBindFramebuffer(GL_READ_FRAMEBUFFER, p.strip ? strip_framebuffer : color_framebuffer ? color_framebuffer : framebuffer);
+-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, destination);
++            render_pass.bind(GL_READ_FRAMEBUFFER, p.strip ? strip_framebuffer : color_framebuffer ? color_framebuffer : framebuffer);
++            render_pass.bind(GL_DRAW_FRAMEBUFFER, destination);
+             const GLenum filter = p.half_scale ? GL_LINEAR : GL_NEAREST;
+             if (p.split) {
+                 // Rows from the frame's target, then the rest from the strip's; destination row r
+                 // holds EFB row p.y + r (times two for half scale), as for one blit.
+                 const int frame_rows = efb_height - p.y, below = p.height - frame_rows, scale = p.half_scale ? 2 : 1;
+                 blit_efb({p.x, 0, p.width, frame_rows}, 0, frame_rows / scale, p.destination_width(), 0, filter);
+-                glBindFramebuffer(GL_READ_FRAMEBUFFER, strip_framebuffer);
++                render_pass.bind(GL_READ_FRAMEBUFFER, strip_framebuffer);
+                 blit_efb({p.x, efb_strip_height - below, p.width, below}, 0, p.destination_height(), p.destination_width(),
+                          frame_rows / scale, filter);
+             } else
+                 blit_efb({p.x, top - p.y - p.height, p.width, p.height}, 0, p.destination_height(), p.destination_width(), 0, filter);
+             if (count > 1) detach_merged(count);
+-            glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++            render_pass.bind(GL_FRAMEBUFFER, framebuffer);
+             gl_check("resident EFB texture blit");
+             return;
+         }
+@@ -2095,7 +2099,7 @@
+             found = std::prev(resident_programs.end());
+         }
+         fullscreen_state();
+-        glBindFramebuffer(GL_FRAMEBUFFER, destination);
++        render_pass.bind(GL_FRAMEBUFFER, destination);
+         glViewport(0, 0, p.destination_width(), p.destination_height());
+         glBindVertexArray(vao);
+         glUseProgram(found->name);
+@@ -2124,7 +2128,7 @@
+         GLenum outputs[merged_targets];
+         for (unsigned i = 0; i < count; ++i) outputs[i] = GL_COLOR_ATTACHMENT0 + i;
+         glInvalidateFramebuffer(GL_FRAMEBUFFER, GLsizei(count), outputs);
+-        glDrawArrays(GL_TRIANGLES, 0, 3);
++        render_pass.draw_full_viewport();
+         glBindSampler(0, 0);
+         if (count > 1) detach_merged(count);
+         gl_check("resident EFB texture copy");
+@@ -2186,9 +2190,9 @@
+         glUseProgram(found->name);
+         glUniform2iv(found->origins, GLsizei(count), origins);
+         glBindTexture(GL_TEXTURE_2D, source);
+-        glDrawArrays(GL_TRIANGLES, 0, 3);
++        render_pass.draw_full_viewport();
+         detach_merged(count);
+-        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++        render_pass.bind(GL_FRAMEBUFFER, framebuffer);
+         gl_check("strip texture copies");
+     }
+     // The swizzle of a target that holds decoded texels; targets are reused across formats.
+@@ -2231,7 +2235,7 @@
+         tile_copies.clear();
+         if (std::none_of(tiles.begin(), tiles.end(), [](const Tile& t) { return t.depth; })) {
+             const GLenum attachment = GL_DEPTH_ATTACHMENT;
+-            glBindFramebuffer(GL_FRAMEBUFFER, tile_framebuffer);
++            render_pass.bind(GL_FRAMEBUFFER, tile_framebuffer);
+             glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &attachment);
+         }
+         for (std::size_t from = 0; from < copies.size();) {
+@@ -2338,7 +2342,7 @@
+         const auto width = c.plan.destination_width(), height = c.plan.destination_height();
+         if (!compute_readback) {
+             std::vector<std::uint8_t> pixels(std::size_t(width) * height * 4);
+-            glBindFramebuffer(GL_FRAMEBUFFER, c.framebuffer);
++            render_pass.bind(GL_FRAMEBUFFER, c.framebuffer);
+             glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+             glPixelStorei(GL_PACK_ALIGNMENT, 1); glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+             glPixelStorei(GL_PACK_SKIP_ROWS, 0); glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+@@ -2358,6 +2362,7 @@
+         const auto done = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+         if (!done) throw std::runtime_error("resident texture-copy fence allocation failed");
+         sync_stats::Wait blocked("materialize-fence");
++        render_pass.end();
+         const bool finished = retired(done, GL_SYNC_FLUSH_COMMANDS_BIT, "resident texture-copy materialization");
+         glDeleteSync(done);
+         if (!finished) throw std::runtime_error("resident texture-copy materialization did not retire");
+@@ -2375,6 +2380,7 @@
+     void retire_frames() {
+         while (frames.size() >= frames_in_flight) {
+             sync_stats::Wait blocked("frame-fence (previous frame)");
++            render_pass.end();
+             if (!retired(frames.front(), GL_SYNC_FLUSH_COMMANDS_BIT, "previous frame"))
+                 throw std::runtime_error("GLES previous frame did not retire");
+             glDeleteSync(frames.front()); frames.pop_front();
+@@ -2404,12 +2410,12 @@
+         glUniform1i(glGetUniformLocation(depth_read_program,"uColor"),1);
+         depth_read_position=glGetUniformLocation(depth_read_program,"uPosition");
+     }
+-    fullscreen_state();glBindFramebuffer(GL_FRAMEBUFFER,target);
++    fullscreen_state();render_pass.bind(GL_FRAMEBUFFER,target);
+     glViewport(0,0,with_color?2*width:width,height);glBindVertexArray(vao);glUseProgram(depth_read_program);
+     glUniform4i(depth_read_position,x,y,scale,width);
+     glActiveTexture(GL_TEXTURE1);glBindSampler(1,0);glBindTexture(GL_TEXTURE_2D,color_texture?color_texture:color);
+     glActiveTexture(GL_TEXTURE0);glBindSampler(0,0);glBindTexture(GL_TEXTURE_2D,depth_texture?depth_texture:depth);
+-    glDrawArrays(GL_TRIANGLES,0,3);
++    render_pass.draw_full_viewport();
+ }
+ void GlesRenderer::Impl::read_depth(int x, int y, int width, int height, std::uint8_t* pixels, int snapshot_index) {
+     if (snapshot_index >= 0) {
+@@ -2417,11 +2423,11 @@
+         const int scale = snapshot.scale;
+         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); glPixelStorei(GL_PACK_ALIGNMENT, 1);
+         glPixelStorei(GL_PACK_ROW_LENGTH, 0); glPixelStorei(GL_PACK_SKIP_ROWS, 0); glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+-        glBindFramebuffer(GL_READ_FRAMEBUFFER, snapshot.framebuffer);
++        render_pass.bind(GL_READ_FRAMEBUFFER, snapshot.framebuffer);
+         for (int row = 0; row < height; ++row) for (int column = 0; column < width; ++column)
+             glReadPixels((x + column) / scale, (y + row) / scale, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                          pixels + (std::size_t(row) * width + column) * 4);
+-        glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
++        render_pass.bind(GL_READ_FRAMEBUFFER, framebuffer);
+         gl_check("native D24 snapshot query");
+         return;
+     } else {
+@@ -2433,7 +2439,7 @@
+     glBindBuffer(GL_PIXEL_PACK_BUFFER,0);glPixelStorei(GL_PACK_ALIGNMENT,1);
+     glPixelStorei(GL_PACK_ROW_LENGTH,0);glPixelStorei(GL_PACK_SKIP_ROWS,0);glPixelStorei(GL_PACK_SKIP_PIXELS,0);
+     read_efb_pixels(x,y,width,height,pixels);
+-    glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
++    render_pass.bind(GL_READ_FRAMEBUFFER, framebuffer);
+     gl_check("native D24 pixel query");
+ }
+ #if defined(STARLET_GX_TRACE)
+@@ -2452,10 +2458,10 @@
+     ++g.efb_writes;
+     try {
+         g.waiting_clears[g.offscreen_attached].clear();
+-        glBindFramebuffer(GL_FRAMEBUFFER, g.framebuffer);
++        g.render_pass.bind(GL_FRAMEBUFFER, g.framebuffer);
+         glDisable(GL_SCISSOR_TEST); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE); glDepthMask(GL_TRUE);
+         glClearColor(color[0] / 255.0f, color[1] / 255.0f, color[2] / 255.0f, 1); glClearDepthf(1);
+-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT); gl_check("EFB clear"); g.rgba6 = false;
++        g.render_pass.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT); gl_check("EFB clear"); g.rgba6 = false;
+     } catch (...) { g.failed = true; throw; }
+ }
+ void GlesRenderer::clear_efb(const EfbClear& operation) {
+@@ -2495,7 +2501,7 @@
+         g.waiting_clears[1].clear();
+         g.swap_offscreen();
+         g.offscreen_attached = false;
+-        glBindFramebuffer(GL_FRAMEBUFFER, g.framebuffer);
++        g.render_pass.bind(GL_FRAMEBUFFER, g.framebuffer);
+         gl_check("offscreen end");
+     }, false, true);
+ }
+@@ -2514,14 +2520,14 @@
+     swap_offscreen();
+     offscreen_attached = true;
+     waiting_clears[1].clear();
+-    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++    render_pass.bind(GL_FRAMEBUFFER, framebuffer);
+     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+         throw std::runtime_error("offscreen framebuffer is incomplete");
+     fullscreen_state();
+     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+     glDepthMask(GL_TRUE);
+     glClearColor(0, 0, 0, 0); glClearDepthf(1);
+-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++    render_pass.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+     gl_check("offscreen begin");
+ }
+ void GlesRenderer::begin_bloom() {
+@@ -2552,7 +2558,7 @@
+     glGenFramebuffers(3, b.framebuffers);
+     for (unsigned i = 0; i < 3; ++i) {
+         storage(b.textures[i], sizes[i][0], sizes[i][1]);
+-        glBindFramebuffer(GL_FRAMEBUFFER, b.framebuffers[i]);
++        render_pass.bind(GL_FRAMEBUFFER, b.framebuffers[i]);
+         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, b.textures[i], 0);
+         if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+             throw std::runtime_error("native bloom framebuffer is incomplete");
+@@ -2602,10 +2608,10 @@
+     std::swap(color, bloom.scene);
+     attach_color();
+     // Cleared where the mask draws render, so the clear starts their render pass.
+-    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++    render_pass.bind(GL_FRAMEBUFFER, framebuffer);
+     fullscreen_state();
+     glClearColor(0, 0, 0, 1);
+-    glClear(GL_COLOR_BUFFER_BIT);
++    render_pass.clear(GL_COLOR_BUFFER_BIT);
+     gl_check("native bloom begin");
+ }
+ void GlesRenderer::Impl::end_bloom_gl(const EfbBloom& p) {
+@@ -2617,11 +2623,11 @@
+     glActiveTexture(GL_TEXTURE0);
+     const GLenum attachment = GL_COLOR_ATTACHMENT0;
+     const auto pass = [&](unsigned level, GLuint source, int width, int height) {
+-        glBindFramebuffer(GL_FRAMEBUFFER, b.framebuffers[level]);
++        render_pass.bind(GL_FRAMEBUFFER, b.framebuffers[level]);
+         glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &attachment);
+         glViewport(0, 0, width, height);
+         glBindTexture(GL_TEXTURE_2D, source);
+-        glDrawArrays(GL_TRIANGLES, 0, 3);
++        render_pass.draw_full_viewport();
+     };
+     glUseProgram(b.programs[0]); glUniform1f(b.threshold, p.threshold);
+     const auto sizes = bloom_sizes();
+@@ -2640,14 +2646,14 @@
+     attach_color();
+     // The colour and depth framebuffer, as the game's draws and depth clear that follow
+     // use it: switching framebuffers would end this render pass and reload the EFB.
+-    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++    render_pass.bind(GL_FRAMEBUFFER, framebuffer);
+     glViewport(0, 0, render_width, render_height);
+     glEnable(GL_BLEND); glBlendEquation(GL_FUNC_ADD); glBlendFunc(GL_ONE, GL_ONE);
+     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
+     glUseProgram(b.programs[3]); glUniform1f(b.intensity, p.intensity / 255.0f);
+     glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, b.textures[2]);
+     glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, b.textures[1]);
+-    glDrawArrays(GL_TRIANGLES, 0, 3);
++    render_pass.draw_full_viewport();
+     glDisable(GL_BLEND); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+     glBindSampler(0, 0); glBindSampler(1, 0);
+     gl_check("native bloom");
+@@ -2680,7 +2686,7 @@
+     }
+     fullscreen_state();
+     // The colour and depth framebuffer keeps the render pass of the draws around the fill.
+-    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++    render_pass.bind(GL_FRAMEBUFFER, framebuffer);
+     glViewport(0, 0, render_width, render_height);
+     glBindVertexArray(vao);
+     glEnable(GL_BLEND); glBlendEquation(GL_FUNC_ADD);
+@@ -2688,7 +2694,7 @@
+     glUseProgram(f.program);
+     glUniform4f(f.color, p.color[0] / 255.0f, p.color[1] / 255.0f, p.color[2] / 255.0f, p.color[3] / 255.0f);
+     glUniform1f(f.threshold, (p.threshold + 0.5f) / 255.0f);
+-    glDrawArrays(GL_TRIANGLES, 0, 3);
++    render_pass.draw_full_viewport();
+     glDisable(GL_BLEND);
+     gl_check("EFB fill by alpha");
+ }
+@@ -2731,7 +2737,7 @@
+     }
+     glBindVertexArray(vao); glUseProgram(clear_program);
+     for (unsigned i = 0; i < 16; ++i) glUniform4i(clear_colors[i], tile[i][0], tile[i][1], tile[i][2], tile[i][3]);
+-    glDrawArrays(GL_TRIANGLES, 0, 3);
++    render_pass.draw_full_viewport();
+ }
+ // waited: a clear without a format change, run late; formats set since then stay.
+ void GlesRenderer::Impl::clear_efb_now(const EfbClear& operation, bool waited) {
+@@ -2742,7 +2748,7 @@
+     const bool replaces_color = whole && operation.color_write && (!operation.rgba6 || operation.alpha_write);
+     try {
+         if (!replaces_color && !waited) g.reinterpret_format(operation.rgba6);
+-        glBindFramebuffer(GL_FRAMEBUFFER,g.framebuffer);
++        render_pass.bind(GL_FRAMEBUFFER,g.framebuffer);
+         const auto scissor = [this](const RasterRect& area) { const auto v = divide_rect(area, divisor); glScissor(v.x,v.y,v.width,v.height); };
+         glViewport(0,0,render_width,render_height); scissor(r);
+         // Mali's r20p0 driver clears under a scissor test with a draw that loads the rest of the pass first.
+@@ -2759,19 +2765,19 @@
+         if (s.width && s.height && !constant) throw std::runtime_error("patterned EFB clears below the frame are not implemented");
+         if (constant && !masks_channels(operation, alpha_write)) {
+             const auto& c=operation.tile[0];glClearColor(c[0]/255.0f,c[1]/255.0f,c[2]/255.0f,c[3]/255.0f);
+-            glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
++            render_pass.clear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+             if (s.width && s.height) {
+-                glBindFramebuffer(GL_FRAMEBUFFER,g.strip_framebuffer); glEnable(GL_SCISSOR_TEST); scissor(s);
+-                glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT); glBindFramebuffer(GL_FRAMEBUFFER,g.framebuffer);
++                render_pass.bind(GL_FRAMEBUFFER,g.strip_framebuffer); glEnable(GL_SCISSOR_TEST); scissor(s);
++                render_pass.clear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT); render_pass.bind(GL_FRAMEBUFFER,g.framebuffer);
+             }
+             gl_check("MainLoop constant EFB clear");if (!waited) g.rgba6=operation.rgba6;return;
+         }
+-        if(operation.depth_write) glClear(GL_DEPTH_BUFFER_BIT);
++        if(operation.depth_write) render_pass.clear(GL_DEPTH_BUFFER_BIT);
+         g.draw_clear(operation.tile);
+         if (s.width && s.height) {
+-            glBindFramebuffer(GL_FRAMEBUFFER,g.strip_framebuffer); glEnable(GL_SCISSOR_TEST); scissor(s);
+-            if(operation.depth_write) glClear(GL_DEPTH_BUFFER_BIT);
+-            g.draw_clear(operation.tile); glBindFramebuffer(GL_FRAMEBUFFER,g.framebuffer);
++            render_pass.bind(GL_FRAMEBUFFER,g.strip_framebuffer); glEnable(GL_SCISSOR_TEST); scissor(s);
++            if(operation.depth_write) render_pass.clear(GL_DEPTH_BUFFER_BIT);
++            g.draw_clear(operation.tile); render_pass.bind(GL_FRAMEBUFFER,g.framebuffer);
+         }
+         gl_check("MainLoop EFB clear"); if (!waited) g.rgba6=operation.rgba6;
+     } catch (...) { g.failed = true; throw; }
+@@ -2804,7 +2810,7 @@
+         g.settle_clear();
+         if (!p.full_replacement) g.reinterpret_format(p.rgba6_copy);
+         auto& program = g.program(p,packet);
+-        glUseProgram(program.name); glBindFramebuffer(GL_FRAMEBUFFER, g.framebuffer);
++        glUseProgram(program.name); render_pass.bind(GL_FRAMEBUFFER, g.framebuffer);
+         glBindVertexArray(g.vao);
+         glBindBuffer(GL_ARRAY_BUFFER, g.vbo); glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(GpuVertex), vertices.data(), GL_STREAM_DRAW);
+         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g.ibo); glBufferData(GL_ELEMENT_ARRAY_BUFFER, indices.size() * sizeof(std::uint16_t), indices.data(), GL_STREAM_DRAW);
+@@ -2870,7 +2876,7 @@
+             glEnable(GL_BLEND); glBlendEquation(GL_FUNC_ADD);
+             glBlendFuncSeparate(factor(p.raster.source_factor, true), factor(p.raster.destination_factor, false), GL_ONE, GL_ZERO);
+         } else glDisable(GL_BLEND);
+-        glDrawElements(GL_TRIANGLES, indices.size(), GL_UNSIGNED_SHORT, nullptr);
++        glDrawElements(GL_TRIANGLES, indices.size(), GL_UNSIGNED_SHORT, nullptr); g.render_pass.drawn();
+         gl_check("GX draw"); g.rgba6=p.rgba6_copy; g.stats.draws+=logical_draws; ++g.stats.submissions;
+     } catch (...) { g.failed = true; throw; }
+ }
+@@ -2941,10 +2947,10 @@
+         try {
+             g.retire_frames();
+             glDisable(GL_SCISSOR_TEST); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+-            glBindFramebuffer(GL_READ_FRAMEBUFFER, g.framebuffer); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
++            g.render_pass.bind(GL_READ_FRAMEBUFFER, g.framebuffer); g.render_pass.bind(GL_DRAW_FRAMEBUFFER, 0);
+             g.blit_efb({0, 0, g.efb_width, g.efb_height}, 0, 0, width, height, GL_NEAREST);
+             gl_check("EFB presentation");
+-            if (g.swap) { sync_stats::Wait blocked("swap (vsync)"); g.swap(); }
++            if (g.swap) { sync_stats::Wait blocked("swap (vsync)"); g.swap(); g.render_pass.end(); }
+             g.fence_frame();
+         } catch (...) { g.failed = true; throw; }
+     }, false);
+@@ -2992,15 +2998,15 @@
+                 glGenTextures(1, &created.texture); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, created.texture);
+                 glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, created.width, created.height);
+                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+-                glGenFramebuffers(1, &created.framebuffer); glBindFramebuffer(GL_FRAMEBUFFER, created.framebuffer);
++                glGenFramebuffers(1, &created.framebuffer); render_pass.bind(GL_FRAMEBUFFER, created.framebuffer);
+                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, created.texture, 0);
+                 g.xfbs.push_back(created); xfb = g.xfbs.end() - 1;
+             }
+             g.release_shown(xfb->texture);
+-            glBindFramebuffer(GL_FRAMEBUFFER, xfb->framebuffer);
++            render_pass.bind(GL_FRAMEBUFFER, xfb->framebuffer);
+         } else {
+             if (xfb != g.xfbs.end()) { glDeleteFramebuffers(1, &xfb->framebuffer); glDeleteTextures(1, &xfb->texture); g.xfbs.erase(xfb); }
+-            glBindFramebuffer(GL_FRAMEBUFFER, g.copy_framebuffer);
++            render_pass.bind(GL_FRAMEBUFFER, g.copy_framebuffer);
+         }
+         glViewport(0, 0, texels, p.height);
+         glBindVertexArray(g.vao);
+@@ -3019,7 +3025,7 @@
+             glUniform4i(rgb ? g.copy_rgb_filter : g.copy_filter, p.filter[0], p.filter[1], p.filter[2],
+                         int(p.clamp_top) | (int(p.clamp_bottom) << 1));
+         }
+-        glDrawArrays(GL_TRIANGLES, 0, 3);
++        render_pass.draw_full_viewport();
+         glBindSampler(0, 0);
+         if (!g.direct) {
+             glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+@@ -3061,7 +3067,7 @@
+                 g.read_depth(p.x,g.efb_height-p.y-p.height,p.width,p.height,pixels.data(),g.selected_snapshot);
+             } else {
+                 g.reinterpret_format(p.rgba6);
+-                glBindFramebuffer(GL_READ_FRAMEBUFFER,g.framebuffer);
++                g.render_pass.bind(GL_READ_FRAMEBUFFER,g.framebuffer);
+                 glBindBuffer(GL_PIXEL_PACK_BUFFER,0);
+                 glPixelStorei(GL_PACK_ALIGNMENT,1); glPixelStorei(GL_PACK_ROW_LENGTH,0);
+                 glPixelStorei(GL_PACK_SKIP_ROWS,0); glPixelStorei(GL_PACK_SKIP_PIXELS,0);
+@@ -3302,9 +3308,9 @@
+         if (!threaded) {
+             g.retire_frames();
+             g.fullscreen_state();
+-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
++            render_pass.bind(GL_FRAMEBUFFER, 0);
+             glClearColor(0, 0, 0, 1);
+-            glClear(GL_COLOR_BUFFER_BIT);
++            render_pass.clear(GL_COLOR_BUFFER_BIT);
+         }
+         sync_stats::tick("presents");
+         if (!black) {
+@@ -3330,7 +3336,7 @@
+                                 f.bytes.data);
+             }
+             if (!threaded) {
+-                glBindFramebuffer(GL_FRAMEBUFFER, 0);
++                render_pass.bind(GL_FRAMEBUFFER, 0);
+                 glBindVertexArray(g.vao);
+                 g.draw_presented(shown);
+             }
+@@ -3338,7 +3344,7 @@
+         gl_check("native VI YUYV presentation");
+         ++g.stats.presentations;
+         if (threaded) { g.hand_over(shown); return; }
+-        if (g.swap) { sync_stats::Wait blocked("swap (vsync)"); g.swap(); }
++        if (g.swap) { sync_stats::Wait blocked("swap (vsync)"); g.swap(); g.render_pass.end(); }
+         g.fence_frame();
+         sync_stats::presented();
+     } catch (...) {
+@@ -3358,6 +3364,7 @@
+         try {
+             fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+             if (!fence) throw std::runtime_error("GLES completion fence allocation failed");
++            g.render_pass.end();
+             const bool finished = retired(fence, GL_SYNC_FLUSH_COMMANDS_BIT, "GPU work");
+             glDeleteSync(fence); fence = nullptr;
+             if (!finished) throw std::runtime_error("GLES GPU work did not retire");
+@@ -3446,7 +3453,7 @@
+             if (!snapshot.texture) {
+                 glActiveTexture(GL_TEXTURE0); glGenTextures(1, &snapshot.texture); glBindTexture(GL_TEXTURE_2D, snapshot.texture);
+                 glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2 * (g.efb_width / scale), g.efb_height / scale);
+-                glGenFramebuffers(1, &snapshot.framebuffer); glBindFramebuffer(GL_FRAMEBUFFER, snapshot.framebuffer);
++                glGenFramebuffers(1, &snapshot.framebuffer); g.render_pass.bind(GL_FRAMEBUFFER, snapshot.framebuffer);
+                 glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, snapshot.texture, 0);
+                 if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                     throw std::runtime_error("EFB snapshot framebuffer is incomplete");
+@@ -3454,6 +3461,8 @@
+             }
+             // Callbacks read single pixels from the readback a frame later, when the pack
+             // has long retired, instead of waiting for it now.
++            const GLenum packed = GL_COLOR_ATTACHMENT0;
++            g.render_pass.bind(GL_FRAMEBUFFER, snapshot.framebuffer); glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &packed);
+             g.pack_efb(snapshot.framebuffer, 0, 0, g.efb_width / scale, g.efb_height / scale, scale / g.divisor, true);
+             if (!snapshot.pack) {
+                 glGenBuffers(1, &snapshot.pack); glBindBuffer(GL_PIXEL_PACK_BUFFER, snapshot.pack);
+@@ -3467,7 +3476,7 @@
+             } else {
+                 const int columns = g.efb_width / scale;
+                 glPixelStorei(GL_PACK_ALIGNMENT, 1);
+-                glBindFramebuffer(GL_READ_FRAMEBUFFER, snapshot.framebuffer);
++                g.render_pass.bind(GL_READ_FRAMEBUFFER, snapshot.framebuffer);
+                 if (column_count == columns && row_count == g.efb_height / scale) {
+                     glPixelStorei(GL_PACK_ROW_LENGTH, 0); glPixelStorei(GL_PACK_SKIP_ROWS, 0); glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+                     glReadPixels(0, 0, 2 * columns, row_count, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+@@ -3482,7 +3491,7 @@
+                 }
+                 glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+             }
+-            glBindFramebuffer(GL_READ_FRAMEBUFFER, g.framebuffer);
++            g.render_pass.bind(GL_READ_FRAMEBUFFER, g.framebuffer);
+             snapshot.ready = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+             if (!snapshot.ready) throw std::runtime_error("EFB snapshot fence allocation failed");
+             g.pending_reads.push_back({index, generation});
+@@ -3637,7 +3646,7 @@
+         throw std::invalid_argument("invalid presentation rectangle");
+     try {
+         glDisable(GL_SCISSOR_TEST); glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+-        glBindFramebuffer(GL_READ_FRAMEBUFFER, g.framebuffer); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, framebuffer);
++        g.render_pass.bind(GL_READ_FRAMEBUFFER, g.framebuffer); g.render_pass.bind(GL_DRAW_FRAMEBUFFER, framebuffer);
+         g.blit_efb({0, g.efb_height - source_height, source_width, source_height}, x, y, x + width, y + height, GL_LINEAR);
+         gl_check("EFB presentation");
+     } catch (...) { g.failed = true; throw; }
+@@ -3707,10 +3716,10 @@
+                 const int scale = snapshots[std::size_t(snapshot)].scale;
+                 glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                 glPixelStorei(GL_PACK_ROW_LENGTH, 0); glPixelStorei(GL_PACK_SKIP_ROWS, 0); glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+-                glBindFramebuffer(GL_READ_FRAMEBUFFER, snapshots[std::size_t(snapshot)].framebuffer);
++                render_pass.bind(GL_READ_FRAMEBUFFER, snapshots[std::size_t(snapshot)].framebuffer);
+                 glReadPixels((color ? efb_width / scale : 0) + x / scale, (efb_height - 1 - y) / scale, 1, 1, GL_RGBA,
+                              GL_UNSIGNED_BYTE, region_miss_pixel.data());
+-                glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
++                render_pass.bind(GL_READ_FRAMEBUFFER, framebuffer);
+                 gl_check("EFB snapshot region miss");
+             } catch (...) { failed = true; throw; }
+         }, true);
+@@ -3770,7 +3779,7 @@
+             glPixelStorei(GL_PACK_ROW_LENGTH, 0); glPixelStorei(GL_PACK_SKIP_ROWS, 0); glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+             glReadPixels(0, 0, g.render_width, g.render_height, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+             glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+-            glBindFramebuffer(GL_READ_FRAMEBUFFER, g.framebuffer);
++            g.render_pass.bind(GL_READ_FRAMEBUFFER, g.framebuffer);
+             if (d.fence) glDeleteSync(d.fence);
+             d.fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+             if (!d.fence) throw std::runtime_error("EFB depth readback fence allocation failed");
+@@ -3800,6 +3809,7 @@
+     g.execute([&g, &d] {
+         try {
+             if (d.ready() || !d.fence) return;
++            g.render_pass.end();
+             if (!retired(d.fence, GL_SYNC_FLUSH_COMMANDS_BIT, "EFB depth readback"))
+                 throw std::runtime_error("EFB depth readback did not retire");
+             g.map_depth_readback(d);
+@@ -3826,7 +3836,7 @@
+     sync_stats::Context ctx_2540("live-color-peek");
+     g.execute([&] {
+         try {
+-            glBindFramebuffer(GL_READ_FRAMEBUFFER, g.framebuffer);
++            g.render_pass.bind(GL_READ_FRAMEBUFFER, g.framebuffer);
+             glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); glPixelStorei(GL_PACK_ALIGNMENT, 1);
+             glPixelStorei(GL_PACK_ROW_LENGTH, 0); glPixelStorei(GL_PACK_SKIP_ROWS, 0); glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+             g.read_efb_pixels(x, g.efb_height - 1 - y, 1, 1, pixel.data());
+@@ -3845,11 +3855,11 @@
+         execute([&] {
+             try {
+                 settle_strip();
+-                glBindFramebuffer(GL_READ_FRAMEBUFFER, strip_framebuffer);
++                render_pass.bind(GL_READ_FRAMEBUFFER, strip_framebuffer);
+                 glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                 glPixelStorei(GL_PACK_ROW_LENGTH, 0); glPixelStorei(GL_PACK_SKIP_ROWS, 0); glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+                 read_efb_pixels(x, row, 1, 1, pixel.data());
+-                glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
++                render_pass.bind(GL_READ_FRAMEBUFFER, framebuffer);
+                 gl_check("EFB strip colour query");
+             } catch (...) { failed = true; throw; }
+         }, true);
+@@ -3866,7 +3876,7 @@
+                 glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                 glPixelStorei(GL_PACK_ROW_LENGTH, 0); glPixelStorei(GL_PACK_SKIP_ROWS, 0); glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+                 read_efb_pixels(0, 0, efb_width, efb_strip_height, live_strip_depth.data());
+-                glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
++                render_pass.bind(GL_READ_FRAMEBUFFER, framebuffer);
+                 gl_check("EFB strip depth query");
+             } catch (...) { failed = true; throw; }
+         }, true);
+@@ -3879,7 +3889,7 @@
+     std::vector<std::uint8_t> pixels(std::size_t(g.efb_width) * g.efb_height * 4);
+     try {
+         g.settle_clear();
+-        glBindFramebuffer(GL_READ_FRAMEBUFFER, g.framebuffer);
++        g.render_pass.bind(GL_READ_FRAMEBUFFER, g.framebuffer);
+         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+         glPixelStorei(GL_PACK_ALIGNMENT, 1);
+         glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+@@ -3912,3 +3922,7 @@
+ }
+ 
+ } // namespace starlet::gx
++
++namespace starlet::gx {
++std::array<std::uint64_t, 2> GlesRenderer::pass_counts() const { return {impl_->render_pass.passes.load(std::memory_order_relaxed), impl_->render_pass.switches_avoided.load(std::memory_order_relaxed)}; }
++}
+--- /dev/null
++++ b/src/gx/gles/pass.hpp
+@@ -0,0 +1,24 @@
++#pragma once
++#include <GLES3/gl32.h>
++#include <atomic>
++#include <cstdint>
++namespace starlet::gx::gl {
++class RenderPass {
++public:
++    void bind(GLenum target, GLuint framebuffer) {
++        if (target != GL_FRAMEBUFFER || framebuffer != bound_) open_ = false;
++        if (target != GL_READ_FRAMEBUFFER) bound_ = framebuffer;
++        glBindFramebuffer(target, framebuffer);
++    }
++    void draw_full_viewport() { glDrawArrays(GL_TRIANGLES, 0, 3); drawn(); }
++    void clear(GLbitfield buffers) { glClear(buffers); drawn(); }
++    void drawn() { if (!open_) { open_ = true; count(passes); } }
++    void end() { open_ = false; }
++    bool open(GLuint framebuffer) const { return open_ && bound_ == framebuffer; }
++    static void count(std::atomic<std::uint64_t>& counter) { counter.fetch_add(1, std::memory_order_relaxed); }
++    std::atomic<std::uint64_t> passes{0}, switches_avoided{0};
++private:
++    GLuint bound_ = 0;
++    bool open_ = false;
++};
++}
+--- a/tests/gx/gles/fake_gles.cpp
++++ b/tests/gx/gles/fake_gles.cpp
+@@ -55,6 +55,7 @@
+ // x, y, width and height. The framebuffer the last glDrawArrays rendered into.
+ unsigned texture_copies = 0;
+ GLuint copy_source = 0, copy_texture = 0, array_framebuffer = 0;
++GLuint element_framebuffer = 0;
+ std::array<GLint, 4> copy_rect{};
+ // The texture bound to unit 3 at the last indexed draw.
+ GLuint draw_texture = 0;
+@@ -335,6 +336,7 @@
+         if (location != fake::uniform_locations.end()) fake::alpha_only_constant = fake::uniform_values[location->second];
+     }
+     ++fake::draws;fake::submitted_index_count=count;
++    fake::element_framebuffer = fake::framebuffer;
+     fake::draw_first = fake::first[fake::bound[3]];
+     fake::draw_texture = fake::bound[3];
+     fake::sampler_seen = fake::samplers[3];
+--- a/tests/gx/gles/renderer_tests.cpp
++++ b/tests/gx/gles/renderer_tests.cpp
+@@ -76,7 +76,7 @@
+ extern unsigned draws_at_blit;
+ extern unsigned clears_at_blit;
+ extern std::map<GLuint, std::array<GLint, 4>> swizzles;
+-extern GLuint copy_source, copy_texture, array_framebuffer, draw_texture;
++extern GLuint copy_source, copy_texture, array_framebuffer, element_framebuffer, draw_texture;
+ extern std::vector<std::pair<GLuint, std::array<GLint, 4>>> array_draws;
+ extern std::array<GLint, 4> copy_rect;
+ extern GLint draw_buffer_limit;
+@@ -436,6 +436,24 @@
+     check(fake::clears==before+2 && fake::draws==draws+1,"the EFB's clear runs before the next draw into it");
+ }
+ // A renderer serves one EFB layout; work planned for another frame height is refused.
++void segments_after_a_clear() {
++    GlesRenderer renderer; Fixture f; f.bp(0x43, 1); f.bp(0x41, 0x18);
++    const auto drawn_into = [&](bool depth) {
++        f.bp(0x40, depth ? 0x17 : 0);
++        renderer.draw_direct(f.decoder.state(), f.command(), f.memory);
++        renderer.peek_color(0, 0);
++        return fake::element_framebuffer;
++    };
++    const auto full = drawn_into(true), color = drawn_into(false);
++    check(full != color, "a depth-free segment that starts a pass leaves depth alone");
++    EfbClear clear; clear.rectangle = {0, 0, 640, 456}; clear.rgba6 = clear.color_write = clear.alpha_write = clear.depth_write = true;
++    renderer.clear_efb(clear);
++    auto before = renderer.pass_counts();
++    check(drawn_into(false) == full, "a depth-free segment stays in the pass of the clear before it");
++    auto after = renderer.pass_counts();
++    check(after[0] == before[0] + 1 && after[1] == before[1] + 1, "one pass for both, counted as a switch avoided");
++    check(drawn_into(false) == color, "a peek between them ends that pass");
++}
+ void efb_layout_boundary() {
+     GlesLimits limits; limits.efb = EfbLayout{480};
+     GlesRenderer renderer(limits); EfbClear clear; clear.efb = EfbLayout{480}; clear.rectangle={0,0,640,480};
+@@ -3048,6 +3066,15 @@
+     fake::map_pattern = false; fake::read_pattern_row = 0;
+     renderer.release_snapshots();
+ }
++void unread_snapshot_targets() {
++    GlesRenderer renderer(batching_limits()); Fixture f;
++    renderer.draw_direct(f.decoder.state(), f.command(), f.memory);
++    const auto invalidated = fake::invalidated.size();
++    renderer.wait_snapshot(renderer.snapshot_efb());
++    check(fake::invalidated.size() == invalidated + 1 && fake::invalidated_framebuffers.back() == fake::array_framebuffer,
++          "a snapshot does not load what its target held");
++    renderer.release_snapshots();
++}
+ void host_bloom() {
+     GlesLimits limits; limits.direct.shading = DirectShading::fast;
+     GlesRenderer renderer(limits);
+@@ -3552,7 +3579,7 @@
+         partial_depth_reads();
+         exact_snapshots();
+         frames_in_flight(); skipped_frames();
+-        region_snapshots(); panfrost_readback(); idle_snapshot_publication();
++        region_snapshots(); unread_snapshot_targets(); segments_after_a_clear(); panfrost_readback(); idle_snapshot_publication();
+         texture_generations();
+         present_mapping(); no_blits_on_the_frame_path();
+         std::cout << "GLES dispatch boundary tests passed (not GPU rendering proof)\n";

@@ -2,7 +2,7 @@
 
 An unofficial, source-only GameCube port project for Linux ARM64 handhelds, primarily the GKD Pixel 2 running ZyperOS. Earlier work targeted the R36S. It uses **Gekko Recomp** and **Starlet** to translate the original PowerPC executable to native ARM64 code and provide its graphics, disc, controller, audio, DSP, and timing interfaces.
 
-**Experimental / not a finished release.** The latest tested private build runs the verified field battle near full speed. Earlier heavy four-enemy battles and late-game spells missed the performance target and still need a matched retest. The source baseline below is not byte-identical to that private optimized build; the later optimization source and findings are provided separately under [research](research/README.md). No hardware test was performed for this source export.
+**Experimental / not a finished release.** The latest Starlet update was installed after a matched snowy field battle improved from 66.1% game speed / 19.8 FPS to 98.6–99.4% / 29.3–29.7 drawn FPS. Earlier heavy four-enemy battles and late-game spells missed the performance target and still need a matched retest. The source baseline below is not byte-identical to that private optimized build; the later optimization source and findings are provided separately under [research](research/README.md). No hardware test was performed for this source export.
 
 ## What you need
 
@@ -31,7 +31,11 @@ For a GKD Ports package, place the locally built runtime, config and launcher in
 
 The goal is **97% original-speed game clock and at least 27 unique rendered FPS simultaneously**, ideally 100% and 30 FPS.
 
-**December 24, latest installed runtime:** a real field battle averaged 99.90% original game speed (eight three-second active-update windows; minimum 99.88%). Five overlapping renderer measurements averaged 29.64 drawn FPS (minimum 28.4, maximum 30.0). Skit entry and exit, battle entry, victory and return to the world were verified, with no ring underruns or dropped audio writes in that test. These measurements are drawn FPS, not an independent unique-frame measurement.
+**December 24, previous installed runtime:** a real field battle averaged 99.90% original game speed (eight three-second active-update windows; minimum 99.88%). Five overlapping renderer measurements averaged 29.64 drawn FPS (minimum 28.4, maximum 30.0). Skit entry and exit, battle entry, victory and return to the world were verified, with no ring underruns or dropped audio writes in that test. These measurements are drawn FPS, not an independent unique-frame measurement.
+
+**December 25 earlier retest, prior private runtime:** synchronized actual snowy field battles (formations 725 and 723) passed 4/4 sampled simultaneous minimum windows, averaging approximately 100% game clock and 29.80 unique swaps/s. These are two lighter encounters, not a retest of dense late-game combat. A newer upstream Starlet shader-sharing candidate showed a small directional reduction in loading hitches but no consistent matched battle/FPS improvement; it was **not installed**, preserving the existing glyph/palette and audio safeguards. See [the measured shader-sharing evaluation](research/updates/20261225-starlet-program-sharing/README.md) for exact encounter/tick comparisons.
+
+**December 25, current installed runtime (Starlet Mali pass):** same snowy encounter/arena/monster and matched first two combat windows: 66.07% / 19.82 FPS on exact prior production, 99.37% / 29.73 FPS and 98.63% / 29.26 FPS on two new runs. These are active-combat drawn FPS measurements; they are not universal minima or proof all heavy late-game scenes meet the target. The [render-pass backport and source archive](research/updates/20261225-starlet-mali-renderpass/README.md) documents the measured result, prior glyph-safe prerequisite and host regressions. Original saves and rollback were preserved.
 
 ### Earlier stress-test results (historical)
 
