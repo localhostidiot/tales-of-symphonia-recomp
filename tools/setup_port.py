@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Stage a source-only ARM64 port with your own local GameCube ISO."""
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import struct
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+PORT = "tales"
+TITLE, GAME_ID, TARGET, FOLDER = {
+    "tales": ("Tales of Symphonia", "GQSEAF", "tales-symphonia", "tales-symphonia"),
+    "robo": ("Custom Robo", "GXCE01", "custom-robo-starlet", "custom-robo-starlet"),
+    "pk": ("PK Colosseum", "GC6E01", "pokemon-colosseum", "pk-colosseum"),
+}[PORT]
+ISO_SIZE = 1459978240
+
+def fail(message):
+    raise SystemExit(message)
+
+def run(*args, cwd=ROOT):
+    print("+", " ".join(map(str, args)), flush=True)
+    subprocess.run([str(a) for a in args], cwd=cwd, check=True)
+
+def validate_disc(path, number):
+    if not path.is_file() or path.stat().st_size != ISO_SIZE:
+        fail(f"{path}: expected full-size raw GameCube ISO ({ISO_SIZE} bytes). Convert your own RVZ/GCM to ISO if needed.")
+    with path.open("rb") as f:
+        header = f.read(32)
+    if (header[:6] != GAME_ID.encode() or header[6:8] != bytes([number, 0])
+            or header[28:32] != bytes.fromhex("c2339f3d")):
+        fail(f"{path}: expected USA {GAME_ID}, revision 0, disc {number + 1}.")
+    print(f"Disc {number + 1} header/size OK (not a full integrity check).")
+
+def validate_elf(path, shared=False):
+    if not path.is_file():
+        fail(f"Not found: {path}")
+    with path.open("rb") as f:
+        header = f.read(64)
+    if (len(header) < 64 or header[:6] != b"\x7fELF\x02\x01"
+            or struct.unpack_from("<H", header, 18)[0] != 183):
+        fail(f"{path}: expected a 64-bit little-endian AArch64 ELF.")
+    if struct.unpack_from("<H", header, 16)[0] not in ((3,) if shared else (2, 3)):
+        fail(f"{path}: expected {'shared library' if shared else 'executable'}.")
+    print(f"ARM64 ELF header OK: {path}")
+
+def prepared_tales():
+    directory = ROOT / "gekko"
+    if not directory.exists():
+        run(sys.executable, ROOT / "tools/prepare.py")
+        return
+    pins = json.loads((ROOT / "dependencies.json").read_text())
+    for checkout, pin, patch in (
+        (directory, pins["gekko"], "gekko-port.patch"),
+        (directory / "third_party/starlet", pins["starlet"], "starlet-port.patch"),
+    ):
+        try:
+            rev = subprocess.check_output(
+                ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
+        except subprocess.CalledProcessError:
+            fail("Incomplete dependency checkout. Use a fresh clone; nothing overwritten.")
+        if rev != pin:
+            fail(f"{checkout} differs from its pinned revision. Use a fresh clone.")
+        data = (ROOT / "patches" / patch).read_bytes().replace(b"\r\n", b"\n")
+        check = subprocess.run(
+            ["git", "-C", str(checkout), "apply", "--reverse", "--check", "-"],
+            input=data, capture_output=True)
+        if check.returncode:
+            fail(f"{checkout}: port patch not fully present. Use a fresh clone.")
+    print("Reusing pinned, patched dependency checkouts.")
+
+def build(args):
+    if platform.system() != "Linux":
+        fail("Use Linux (Ubuntu under WSL2 is OK), or supply --runtime.")
+    native = platform.machine().lower() in ("aarch64", "arm64")
+    if not native and not args.arm64_prefix and not args.toolchain:
+        fail("Cross-building requires --arm64-prefix /path/to/arm64/development/prefix or --toolchain. See README.")
+    for tool in ("git", "cmake", "ninja"):
+        if not shutil.which(tool):
+            fail(f"Missing build tool: {tool}. See README prerequisites.")
+    if PORT == "tales":
+        prepared_tales()
+    else:
+        run(sys.executable, ROOT / "tools/prepare.py")
+    build_dir = ROOT / "build-easy-arm64"
+    config = ["cmake", "-S", ROOT, "-B", build_dir, "-G", "Ninja",
+              "-DCMAKE_BUILD_TYPE=Release"]
+    if args.toolchain:
+        config.append(f"-DCMAKE_TOOLCHAIN_FILE={args.toolchain}")
+    elif not native:
+        config.append(f"-DCMAKE_TOOLCHAIN_FILE={ROOT / 'cmake/arm64-linux-gnu.cmake'}")
+    if args.arm64_prefix:
+        config.append(f"-DPORT_ARM64_PREFIX={args.arm64_prefix}")
+    run(*config)
+    run("cmake", "--build", build_dir, "--target", TARGET, "--parallel", args.jobs)
+    return build_dir / TARGET
+
+def copy_file(source, target, executable=False):
+    shutil.copyfile(source, target)
+    if executable and os.name != "nt":
+        target.chmod(0o755)
+
+LAUNCH = r"""#!/bin/sh
+set -eu
+ports=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+root="$ports/@FOLDER@"
+cd "$root"
+test -x "./@TARGET@" && test -r "./@DISC@" && test -r "./@CFG@" || {
+    printf '%s\n' 'Missing locally built game runtime, config or disc. See README.' >&2
+    exit 1
+}
+mkdir -p saves cache
+@EXTRA@
+export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-alsa}" SDL_JOYSTICK_HIDAPI=0
+export GCRT_VI=lock MESA_SHADER_CACHE_DIR="$root/cache" XDG_CACHE_HOME="$root/cache"
+exec "./@TARGET@" "$root/@DISC@" "$root/saves" "$root/cache" --draw-rate 30 >"$root/last-run.log" 2>&1
+"""
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--disc", type=Path, required=True, help="your USA revision 0 raw ISO")
+    if PORT == "tales":
+        p.add_argument("--disc2", type=Path, help="optional original US disc 2")
+    p.add_argument("--output", type=Path, required=True,
+                   help="new local staging directory outside repo; never overwrites")
+    p.add_argument("--runtime", type=Path, required=PORT == "pk",
+                   help="existing locally built ARM64 executable instead of building")
+    if PORT != "pk":
+        p.add_argument("--jobs", type=int, default=4)
+        p.add_argument("--arm64-prefix", type=Path)
+        p.add_argument("--toolchain", type=Path)
+    if PORT == "pk":
+        p.add_argument("--config", required=True, type=Path,
+                       help="colosseum.cfg from the same local build")
+        p.add_argument("--overlay", type=Path,
+                       help="optional matching local ARM64 controller overlay shim; RG28XX only")
+    if PORT == "robo":
+        p.add_argument("--fonts", type=Path,
+                       help="optional folder containing the three pinned Dolphin replacement font files")
+    p.add_argument("--device", choices=["generic", "gkd-pixel2", "rg28xx"], default="generic",
+                   help="select the controller defaults for your handheld")
+    p.add_argument("--check", action="store_true", help="validate inputs; no build, copy or download")
+    args = p.parse_args()
+    for name, value in vars(args).items():
+        if isinstance(value, Path):
+            setattr(args, name, value.expanduser().resolve())
+    output = args.output
+    if output == ROOT or ROOT in output.parents or output.exists():
+        fail("Choose a new staging directory outside the source repository.")
+    if not output.parent.is_dir():
+        fail("Create the staging directory's parent first.")
+    validate_disc(args.disc, 0)
+    disc2 = getattr(args, "disc2", None)
+    if disc2:
+        validate_disc(disc2, 1)
+    if args.runtime:
+        validate_elf(args.runtime)
+    if PORT == "pk":
+        if not args.config.is_file() or not args.config.stat().st_size:
+            fail("Supply matching nonempty local colosseum.cfg.")
+        if args.overlay:
+            if args.device != "rg28xx":
+                fail("--overlay is only for --device rg28xx; do not preload it on GKD.")
+            validate_elf(args.overlay, shared=True)
+    if PORT != "pk":
+        if args.jobs < 1:
+            fail("--jobs must be positive.")
+        if args.toolchain and not args.toolchain.is_file():
+            fail("Toolchain file not found.")
+        if args.arm64_prefix and not args.arm64_prefix.is_dir():
+            fail("ARM64 development prefix not found.")
+    if PORT == "robo" and args.fonts:
+        for name in ("font_western.bin", "font_japanese.bin", "font-licenses.txt"):
+            if not (args.fonts / name).is_file():
+                fail(f"Missing local replacement font file: {name}")
+    if args.check:
+        print("Input check complete. Nothing copied, built or downloaded.")
+        return
+    runtime = args.runtime or build(args)
+    validate_elf(runtime)
+    needed = args.disc.stat().st_size + (disc2.stat().st_size if disc2 else 0)
+    needed += runtime.stat().st_size + 16 * 1024 * 1024
+    if shutil.disk_usage(output.parent).free < needed:
+        fail("Not enough free space for the new staging directory.")
+    # Never write to an existing port or save directory.
+    output.mkdir()
+    ports = output / "Ports"
+    root = ports / FOLDER
+    root.mkdir(parents=True)
+    if PORT == "robo":
+        (root / "bin").mkdir()
+        copy_file(runtime, root / "bin" / TARGET, True)
+        launcher = ports / "Custom Robo.sh"
+        launcher.write_bytes((ROOT / "ports" / "Custom Robo.sh").read_bytes().replace(b"\r\n", b"\n"))
+        if os.name != "nt":
+            launcher.chmod(0o755)
+        copy_file(args.disc, root / "game.iso")
+        fonts = root / "sys"
+        if args.fonts:
+            fonts.mkdir()
+            for name in ("font_western.bin", "font_japanese.bin", "font-licenses.txt"):
+                copy_file(args.fonts / name, fonts / name)
+        run(sys.executable, ROOT / "tools/fetch_fonts.py", fonts)
+    else:
+        copy_file(runtime, root / TARGET, True)
+        if PORT == "tales":
+            copy_file(args.disc, root / "disc1.iso")
+            if disc2:
+                copy_file(disc2, root / "disc2.iso")
+            copy_file(ROOT / "disc1.cfg", root / "disc1.cfg")
+            disc, cfg = "disc1.iso", "disc1.cfg"
+            extra = 'unset GCRT_TOS_NEXT_DISC\nif [ -r "$root/disc2.iso" ]; then export GCRT_TOS_NEXT_DISC="$root/disc2.iso"; fi'
+        else:
+            copy_file(args.disc, root / "disc.iso")
+            copy_file(args.config, root / "colosseum.cfg")
+            disc, cfg, extra = "disc.iso", "colosseum.cfg", ""
+            if args.overlay:
+                copy_file(args.overlay, root / "controller-overlay.so")
+                extra = ('export SPO_CONFIG="$root/overlay.ini" SPO_PORT_NAME="PK Colosseum"\n'
+                         'export LD_PRELOAD="$root/controller-overlay.so${LD_PRELOAD:+:$LD_PRELOAD}"')
+        if args.device == "gkd-pixel2":
+            extra += "\nexport SDL_GAMECONTROLLERCONFIG='19000000010000000221000000010000,gkd_pixel2_joypad,a:b0,b:b1,x:b3,y:b2,back:b8,start:b9,leftshoulder:b4,rightshoulder:b5,dpup:b10,dpdown:b11,dpleft:b12,dpright:b13,lefttrigger:b6,righttrigger:b7,-lefty:b10,+lefty:b11,-leftx:b12,+leftx:b13,crc:d243,platform:Linux,'"
+            if PORT == "pk":
+                extra += "\nexport GCRT_PIXEL2=1"
+        launcher = LAUNCH
+        for name, value in (("FOLDER", FOLDER), ("TARGET", TARGET), ("DISC", disc),
+                            ("CFG", cfg), ("EXTRA", extra)):
+            launcher = launcher.replace("@" + name + "@", value)
+        launch_path = ports / (TITLE + ".sh")
+        launch_path.write_bytes(launcher.encode())
+        if os.name != "nt":
+            launch_path.chmod(0o755)
+    print(f"Staged {TITLE} at {ports}")
+    print("Copy CONTENTS of Ports to your handheld's actual Ports folder; do not overwrite an existing port.")
+    print("First launch translates your own game locally; allow space for caches and saves.")
+    print("Keep this staged folder, discs, executable and saves private. Do not publish them.")
+
+if __name__ == "__main__":
+    main()

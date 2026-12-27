@@ -4,6 +4,18 @@ An unofficial, source-only GameCube port project for Linux ARM64 handhelds, prim
 
 **Experimental / not a finished release.** Attempts to maintain a flat 30 FPS while preserving original game timing. Full speed and smooth rendering are not guaranteed in every scene; heavy combat and transitions can still drop frames. The source baseline below is not byte-identical to the private optimized build; separate source and findings are archived under [research](research/README.md).
 
+## Quick start (own disc images)
+
+You only need your own USA revision 0 ISO(s) and an ARM64 Linux development environment. In Ubuntu/Debian (or Ubuntu under WSL2), install the build dependencies below. From a fresh clone of this repository:
+
+    python3 tools/setup_port.py --disc ~/games/disc1.iso --disc2 ~/games/disc2.iso --output ~/tos-port --device gkd-pixel2
+
+Disc 2 is optional if you only want to start the game. On an x86-64 computer, add `--arm64-prefix /path/to/target/development/prefix` after installing an AArch64 cross compiler and SDL2/GLES target development headers and libraries; or use `--toolchain /path/to/toolchain.cmake`. The shipped toolchain expects `include/SDL2`, `include/GLES3` and `lib/aarch64-linux-gnu` under that prefix. Use a sysroot compatible with the handheld, not your PC's libraries. If you have already built **this public baseline**, add `--runtime /path/to/tales-symphonia` to skip building. Add `--check` to validate the files before copying.
+
+Copy the **contents** of the new `~/tos-port/Ports` directory into the handheld's configured Ports launch-script directory (on ZyperOS, `Roms/Ports`); keep the launcher and its data directory beside each other. Select **Tales of Symphonia** in Ports. The first launch builds game code from your own ISO locally. The script checks the game ID, revision, disc numbering, full ISO size and ARM64 executable header. It refuses existing output directories and never overwrites installed games or saves. For RG28XX select `--device rg28xx`; the separately documented RG28XX remap research patch is not automatically integrated into the source baseline. This is the public baseline, not a redistributable copy of the private optimized build.
+
+No game files are fetched from the internet. Keep the staged directory private. Full hardware playthrough and automatic swapping on this exact baseline remain unverified.
+
 ## What you need
 
 - A personally dumped US GameCube copy of Tales of Symphonia, revision 0 (game ID GQSEAF). Disc 1 is required; Disc 2 is needed for the second half of the game.
