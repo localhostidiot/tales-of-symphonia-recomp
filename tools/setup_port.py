@@ -107,17 +107,18 @@ def copy_file(source, target, executable=False):
 LAUNCH = r"""#!/bin/sh
 set -eu
 ports=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
-root="$ports/@FOLDER@"
+@ROOT@
+saves="$root/saves"
 cd "$root"
 test -x "./@TARGET@" && test -r "./@DISC@" && test -r "./@CFG@" || {
     printf '%s\n' 'Missing locally built game runtime, config or disc. See README.' >&2
     exit 1
 }
-mkdir -p saves cache
+mkdir -p "$saves" "$root/cache"
 @EXTRA@
 export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-alsa}" SDL_JOYSTICK_HIDAPI=0
 export GCRT_VI=lock MESA_SHADER_CACHE_DIR="$root/cache" XDG_CACHE_HOME="$root/cache"
-exec "./@TARGET@" "$root/@DISC@" "$root/saves" "$root/cache" --draw-rate 30 >"$root/last-run.log" 2>&1
+exec "./@TARGET@" "$root/@DISC@" "$saves" "$root/cache" --draw-rate 30 >"$root/last-run.log" 2>&1
 """
 
 def main():
@@ -143,12 +144,15 @@ def main():
                        help="optional folder containing the three pinned Dolphin replacement font files")
     p.add_argument("--device", choices=["generic", "gkd-pixel2", "rg28xx"], default="generic",
                    help="select the controller defaults for your handheld")
+    p.add_argument("--layout", choices=["muos", "zyperos", "paperplane", "portable"],
+                   help="SD layout; defaults to muOS for RG28XX, ZyperOS for GKD and portable otherwise")
     p.add_argument("--check", action="store_true", help="validate inputs; no build, copy or download")
     args = p.parse_args()
     for name, value in vars(args).items():
         if isinstance(value, Path):
             setattr(args, name, value.expanduser().resolve())
     output = args.output
+    layout = args.layout or {"rg28xx": "muos", "gkd-pixel2": "zyperos", "generic": "portable"}[args.device]
     if output == ROOT or ROOT in output.parents or output.exists():
         fail("Choose a new staging directory outside the source repository.")
     if not output.parent.is_dir():
@@ -188,14 +192,32 @@ def main():
         fail("Not enough free space for the new staging directory.")
     # Never write to an existing port or save directory.
     output.mkdir()
-    ports = output / "Ports"
-    root = ports / FOLDER
+    if layout == "muos":
+        # muOS scans ROMS/PORTS but PortMaster payloads belong in root ports.
+        launches = output / "ROMS" / "PORTS"
+        payloads = output / "ports"
+        root_line = 'root="$ports/../../ports/' + FOLDER + '"'
+    elif layout in ("zyperos", "paperplane"):
+        launches = payloads = output / "Roms" / ("Ports" if layout == "zyperos" else "PORTS")
+        root_line = 'root="$ports/' + FOLDER + '"'
+    else:
+        launches = payloads = output / "Ports"
+        root_line = 'root="$ports/' + FOLDER + '"'
+    # Resolve absolute data path before changing cwd, including the split layout.
+    root_line += '\nroot=$(CDPATH= cd -- "$root" && pwd -P)'
+    root = payloads / FOLDER
     root.mkdir(parents=True)
+    launches.mkdir(parents=True, exist_ok=True)
     if PORT == "robo":
         (root / "bin").mkdir()
         copy_file(runtime, root / "bin" / TARGET, True)
-        launcher = ports / "Custom Robo.sh"
-        launcher.write_bytes((ROOT / "ports" / "Custom Robo.sh").read_bytes().replace(b"\r\n", b"\n"))
+        launcher = launches / "Custom Robo.sh"
+        code = (ROOT / "ports" / "Custom Robo.sh").read_text()
+        code = code.replace('root="$ports/custom-robo-starlet"', root_line)
+        if layout != "zyperos" or args.device != "gkd-pixel2":
+            # Do not apply the RK3326 clock profile on other OS/hardware.
+            code = code.replace("set -eu", "set -eu\nexport CR_CPU_PROFILE=original CR_MEMORY_PROFILE=original", 1)
+        launcher.write_bytes(code.encode())
         if os.name != "nt":
             launcher.chmod(0o755)
         copy_file(args.disc, root / "game.iso")
@@ -227,15 +249,19 @@ def main():
             if PORT == "pk":
                 extra += "\nexport GCRT_PIXEL2=1"
         launcher = LAUNCH
-        for name, value in (("FOLDER", FOLDER), ("TARGET", TARGET), ("DISC", disc),
+        for name, value in (("ROOT", root_line), ("TARGET", TARGET), ("DISC", disc),
                             ("CFG", cfg), ("EXTRA", extra)):
             launcher = launcher.replace("@" + name + "@", value)
-        launch_path = ports / (TITLE + ".sh")
+        launch_path = launches / (TITLE + ".sh")
         launch_path.write_bytes(launcher.encode())
         if os.name != "nt":
             launch_path.chmod(0o755)
-    print(f"Staged {TITLE} at {ports}")
-    print("Copy CONTENTS of Ports to your handheld's actual Ports folder; do not overwrite an existing port.")
+    print(f"Staged {TITLE} at {output} (layout: {layout})")
+    if layout == "portable":
+        print("Copy contents of Ports to your configured Ports directory, preserving launcher and data folder together.")
+    else:
+        print("Copy the CONTENTS of this staging directory to the SD card's games partition root; preserve both directory paths.")
+    print("Never overwrite an existing port or saves without backing up.")
     print("First launch translates your own game locally; allow space for caches and saves.")
     print("Keep this staged folder, discs, executable and saves private. Do not publish them.")
 
