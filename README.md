@@ -2,6 +2,8 @@
 
 An unofficial, source-only GameCube port project for Linux ARM64 handhelds, primarily the GKD Pixel 2 running ZyperOS, also tested on the Anbernic RG28XX running muOS. Earlier work targeted the R36S. It uses **Gekko Recomp** and **Starlet** to translate the original PowerPC executable to native ARM64 code and provide its graphics, disc, controller, audio, DSP, and timing interfaces.
 
+**Upstream credits:** [Producdevity / Gekko Recomp](https://github.com/Producdevity/gekko-recomp) and [Starlet](https://github.com/Producdevity/starlet) provide the core recompiler and runtime. Development and handheld testing guidance comes from [SBC Handheld Development Skill](https://github.com/Producdevity/sbc-handheld-development-skill). The controller overlay work builds on [SBC Port Overlay](https://github.com/Producdevity/sbc-port-overlay). See [full credits and research references](CREDITS.md).
+
 **Experimental / not a finished release.** Attempts to maintain a flat 30 FPS while preserving original game timing. Full speed and smooth rendering are not guaranteed in every scene; heavy combat and transitions can still drop frames. The source baseline below is not byte-identical to the private optimized build; separate source and findings are archived under [research](research/README.md).
 
 ## Quick start (own disc images)
