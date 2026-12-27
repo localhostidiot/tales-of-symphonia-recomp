@@ -1,0 +1,204 @@
+--- a/starlet/src/gx/gles/direct.cpp
++++ b/starlet/src/gx/gles/direct.cpp
+@@ -30,6 +30,8 @@
+ #include <unordered_set>
+ 
+ namespace starlet::gx {
++// Owned by the synchronous GX Sink draw scope. Default off on every thread.
++thread_local bool tos_direct_town_memo_scope=false;
+ namespace {
+ // A block's stamp: its first eight bytes, unique per copy and block.
+ std::uint64_t stamp_word(std::uint64_t stamp, std::size_t block) { return stamp * 0x9e3779b97f4a7c15ull + block; }
+@@ -2426,12 +2428,110 @@
+         if (format.matrices) for (auto w : stream_matrix_latches(state)) k.push_back(w);
+         std::tie(geometry_key_hash, geometry_key_hash2) = hash_words_twice(k);
+     }
++    // Direct FIFO records own every input byte. Cache only the exact conversion
++    // result; all eye transforms, TEV, clipping, textures and draw order still run
++    // per original current draw. Indexed/matrix/merged/unknown shapes use stock.
++    struct DirectMemoSlot {
++        bool valid=false,ready=false;
++        std::uint8_t primitive=0,vat=0;
++        std::uint16_t count=0,stride=0,fifo_size=0,vertex_size=0,index_count=0;
++        std::uint32_t format_id=0;
++        std::array<std::uint32_t,5> cp{};
++        std::array<std::uint8_t,sizeof(VertexLayout)> layout{};
++        std::array<std::uint8_t,512> fifo{};
++        std::array<std::uint8_t,4096> vertices{};
++        std::array<std::uint32_t,192> indices{};
++        std::array<float,6> bounds{};
++        StreamResult result{};
++    };
++    std::unique_ptr<DirectMemoSlot> direct_memo_slot;
++    unsigned direct_memo_miss_run=0,direct_memo_cooldown=0,direct_memo_credit=0;
++    struct DirectMemoStats {std::uint64_t calls=0,eligible=0,hits=0,misses=0,armed=0,bypass=0,resets=0,rejected=0,verified=0;} direct_memo_stats;
++    static bool direct_memo_enabled(){static const bool v=std::getenv("TOS_QA_DIRECT_MEMO")!=nullptr;return v;}
++    static bool direct_memo_verify(){static const bool v=std::getenv("TOS_QA_DIRECT_MEMO_VERIFY")!=nullptr;return v;}
++    void report_direct_memo(){
++        if(!direct_memo_enabled()||frame%120!=0)return;const auto& c=direct_memo_stats;
++        std::fprintf(stderr,"TOS QA adaptive memo frame=%llu calls=%llu eligible=%llu hits=%llu misses=%llu armed=%llu bypass=%llu resets=%llu rejected=%llu verified=%llu cooldown=%u credit=%u\n",
++          (unsigned long long)frame,(unsigned long long)c.calls,(unsigned long long)c.eligible,(unsigned long long)c.hits,
++          (unsigned long long)c.misses,(unsigned long long)c.armed,(unsigned long long)c.bypass,(unsigned long long)c.resets,
++          (unsigned long long)c.rejected,(unsigned long long)c.verified,direct_memo_cooldown,direct_memo_credit);
++        direct_memo_stats={};
++    }
++    StreamResult memo_direct_records(const State& state,const Draw& draw,MemoryReader& memory,const StreamFormat& format,
++                              std::vector<std::uint8_t>& output,std::vector<std::uint32_t>& elements,std::uint32_t first,
++                              std::array<float,6>* object_bounds){
++        auto& stats=direct_memo_stats;++stats.calls;
++        const auto original=[&](std::array<float,6>* bounds){return append_stream_vertices(state,draw,memory,format,output,elements,first,nullptr,bounds);};
++        // No hashing, array lookup or record packing in low-reuse phases.
++        // Actual reused records accumulate a bounded credit. A short diverse
++        // group in an otherwise repetitive town drains only some credit; in
++        // combat at most 256 differing direct records exhaust it, then 16
++        // misses back off 1024 calls. No draw result/eligibility decision changes.
++        if(direct_memo_cooldown){--direct_memo_cooldown;++stats.bypass;return original(object_bounds);}
++        if(draw.merged()||format.matrices||format.registers||draw.vat>7||draw.vertex_count<3||draw.vertex_count>64||
++           !draw.vertices.data||draw.vertices.size>512||
++           (draw.primitive!=0x80&&draw.primitive!=0x90&&draw.primitive!=0x98&&draw.primitive!=0xa0)||
++           std::size_t{draw.vertex_count}*format.stride>4096)return original(object_bounds);
++        const std::array<std::uint32_t,5> cp{{state.cp(0x50),state.cp(0x60),state.cp(0x70+draw.vat),state.cp(0x80+draw.vat),state.cp(0x90+draw.vat)}};
++        const auto fid=format_key(format);
++        if(!direct_memo_slot)direct_memo_slot=std::make_unique<DirectMemoSlot>();
++        auto& e=*direct_memo_slot;
++        const bool match=e.valid&&e.primitive==draw.primitive&&e.vat==draw.vat&&e.count==draw.vertex_count&&e.stride==format.stride&&
++           e.format_id==fid&&e.fifo_size==draw.vertices.size&&e.cp==cp&&!std::memcmp(e.layout.data(),&draw.layout,sizeof(VertexLayout))&&
++           !std::memcmp(e.fifo.data(),draw.vertices.data,draw.vertices.size);
++        if(match){
++            ++stats.eligible;
++            if(e.ready){
++                direct_memo_miss_run=0;
++                if(direct_memo_credit<256)++direct_memo_credit;
++                ++stats.hits;
++                if(direct_memo_verify()){
++                    const auto v=output.size(),i=elements.size();std::array<float,6> b{};
++                    const auto r=original(&b);
++                    if(!r||r.error!=e.result.error||r.topology!=e.result.topology||r.vertices!=e.result.vertices||r.indices!=e.result.indices||
++                       output.size()-v!=e.vertex_size||elements.size()-i!=e.index_count||std::memcmp(output.data()+v,e.vertices.data(),e.vertex_size)||
++                       std::memcmp(b.data(),e.bounds.data(),sizeof b))throw std::runtime_error("TOS adaptive memo original conversion mismatch");
++                    for(std::size_t k=0;k<e.index_count;++k)if(elements[i+k]!=first+e.indices[k])throw std::runtime_error("TOS adaptive memo original index mismatch");
++                    if(object_bounds)*object_bounds=b;++stats.verified;return r;
++                }
++                const auto at=output.size();output.resize(at+e.vertex_size);std::memcpy(output.data()+at,e.vertices.data(),e.vertex_size);
++                const auto ei=elements.size();elements.resize(ei+e.index_count);
++                for(std::size_t k=0;k<e.index_count;++k)elements[ei+k]=first+e.indices[k];
++                if(object_bounds)*object_bounds=e.bounds;return e.result;
++            }
++            // Second exact consecutive observation; only now compute the full
++            // authoritative box and retain original converted byte records.
++            const auto v=output.size(),i=elements.size();std::array<float,6> local{};
++            auto* b=object_bounds?object_bounds:&local;const auto r=original(b);
++            if(!r||output.size()<v||elements.size()<i||output.size()-v>e.vertices.size()||elements.size()-i>e.indices.size()){e.valid=false;return r;}
++            e.vertex_size=static_cast<std::uint16_t>(output.size()-v);std::memcpy(e.vertices.data(),output.data()+v,e.vertex_size);
++            e.index_count=static_cast<std::uint16_t>(elements.size()-i);for(std::size_t k=0;k<e.index_count;++k)e.indices[k]=elements[i+k]-first;
++            e.bounds=*b;e.result=r;e.ready=true;++stats.armed;return r;
++        }
++        const auto direct=[](const Attribute& a){return a.mode==AttributeMode::none||a.mode==AttributeMode::direct;};
++        if(draw.layout.position.mode!=AttributeMode::direct||!direct(draw.layout.normal)||
++           std::any_of(draw.layout.matrix_indices.begin(),draw.layout.matrix_indices.end(),[](bool b){return b;})||
++           !std::all_of(draw.layout.colors.begin(),draw.layout.colors.end(),direct)||!std::all_of(draw.layout.texcoords.begin(),draw.layout.texcoords.end(),direct)){
++           ++stats.rejected;return original(object_bounds);
++        }
++        ++stats.eligible;++stats.misses;
++        if(direct_memo_credit)--direct_memo_credit;
++        if(++direct_memo_miss_run>=16&&!direct_memo_credit){direct_memo_miss_run=0;direct_memo_cooldown=1024;e.valid=e.ready=false;++stats.resets;return original(object_bounds);}
++        // First sight: only own exact immutable key bytes. Do not hash or pack
++        // unique battle payloads, and never calculate bounds the caller doesn't need.
++        e.valid=false;e.ready=false;e.primitive=draw.primitive;e.vat=draw.vat;e.count=draw.vertex_count;e.stride=format.stride;e.format_id=fid;e.cp=cp;
++        e.fifo_size=static_cast<std::uint16_t>(draw.vertices.size);std::memcpy(e.layout.data(),&draw.layout,sizeof(VertexLayout));
++        std::memcpy(e.fifo.data(),draw.vertices.data,e.fifo_size);
++        const auto r=original(object_bounds);e.valid=bool(r);return r;
++    }
+     StreamResult append_converted(const State& state, const Draw& draw, MemoryReader& memory, const StreamFormat& format,
+                                   std::vector<std::uint8_t>& output, std::vector<std::uint32_t>& elements, std::uint32_t first,
+                                   std::array<float, 6>* object_bounds = nullptr, ConvertedGeometry** retained = nullptr) {
+         const auto identity = memory.source_identity(draw.vertices.data, draw.vertices.size);
+-        if (!identity.generation || !limits.geometries)
++        if (!identity.generation || !limits.geometries) {
++            if (tos_direct_town_memo_scope && direct_memo_enabled()) return memo_direct_records(state,draw,memory,format,output,elements,first,object_bounds);
+             return append_stream_vertices(state, draw, memory, format, output, elements, first, nullptr, object_bounds);
++        }
+         build_geometry_key(state, draw, format, false);
+         if (converted_bytes > 16 * 1024 * 1024 || converted_geometry.size() >= 4096) {
+             for (auto& entry : converted_geometry) release_stream(entry.second);
+@@ -3992,7 +4092,7 @@
+ void GlesDirect::flush() { impl_->flush(); }
+ void GlesDirect::discard_draws() { impl_->flush(true); }
+ std::uint64_t GlesDirect::rendered_flushes() const { return impl_->rendered_flushes; }
+-void GlesDirect::next_frame() { ++impl_->frame; impl_->textures_changed(); impl_->pack_loose(); impl_->prune_compositions(); }
++void GlesDirect::next_frame() { ++impl_->frame; impl_->report_direct_memo(); impl_->textures_changed(); impl_->pack_loose(); impl_->prune_compositions(); }
+ void GlesDirect::invalidate(const void* data, std::size_t size) {
+     impl_->invalidate_pointer(static_cast<const std::uint8_t*>(data), size);
+ }
+--- a/gekko/runtime/src/gx_starlet.cpp
++++ b/gekko/runtime/src/gx_starlet.cpp
+@@ -11,6 +11,7 @@
+ #include <map>
+ #include <memory>
+ 
++namespace starlet::gx { extern thread_local bool tos_direct_town_memo_scope; }
+ namespace gcrt {
+ namespace {
+ 
+@@ -100,6 +101,7 @@
+     // A town marker owns at most the next actual display copy; restore on an unmatched end.
+     DrawRate before_town;
+     bool town_pending=false;
++    bool town_memo_pending=false; // positive own marker only; uncertain values clear this without changing rate
+ 
+     std::map<std::uint32_t, unsigned> copy_targets;
+     bool draw(const sg::State& state, const sg::Draw& d, sg::MemoryReader& memory) override {
+@@ -135,7 +137,26 @@
+                 }
+             }
+         }
+-        if (renderer && !skip_draws && rate.drawing) renderer->draw(state, d, memory);
++        if (renderer && !skip_draws && rate.drawing) {
++            // The ordered verified town pass already exists in this Sink.
++            // Synchronous draw_direct uses this same decoder/GX owner thread.
++            // Scope only actual positive town draws; restore even on exceptions.
++            if (town_pending && town_memo_pending) {
++                struct Scope {
++                    bool prior=sg::tos_direct_town_memo_scope;
++                    Scope(){sg::tos_direct_town_memo_scope=true;}
++                    ~Scope(){sg::tos_direct_town_memo_scope=prior;}
++                } scope;
++                renderer->draw(state,d,memory);
++            } else if (sg::tos_direct_town_memo_scope) {
++                // Fail closed even if a renderer somehow re-enters another Sink.
++                struct Scope {
++                    Scope(){sg::tos_direct_town_memo_scope=false;}
++                    ~Scope(){sg::tos_direct_town_memo_scope=true;}
++                } scope;
++                renderer->draw(state,d,memory);
++            } else renderer->draw(state,d,memory);
++        }
+         return true;
+     }
+     bool invalidate_vertices() override { return true; }
+@@ -148,13 +169,16 @@
+                 // Nested or repeated markers cannot retain an old pending scope.
+                 if(town_pending)rate=before_town;
+                 before_town=rate;town_pending=true;
++                town_memo_pending=bool(value&1);
+                 rate.set(value&1,now_ns());
+                 return false;
+             }
+             if(value==kTownEnd){
++                town_memo_pending=false;
+                 if(town_pending){rate=before_town;town_pending=false;}
+                 return false;
+             }
++            town_memo_pending=false;
+             if ((value & ~1u) != kDrawPass) return true;
+             // Existing world/battle marker supersedes a pending town pass.
+             town_pending=false;
+@@ -200,7 +224,7 @@
+                 if (draw_gap_ns) last_drawn_xfb = destination;
+                 if (renderer) renderer->display_copy(plan, destination);
+             }
+-            town_pending=false;
++            town_pending=false;town_memo_pending=false;
+             if (draw_gap_ns) rate.next_frame();
+         } else if (rate.drawing) {
+             ++stats.texture_copies;

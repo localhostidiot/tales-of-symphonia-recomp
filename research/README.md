@@ -28,4 +28,4 @@ The standalone public baseline is a starting point; this archive records later n
 
 [Upstream shader-program sharing evaluation](updates/20261225-starlet-program-sharing/README.md) records the actual GKD control/candidate results and why the existing private release was retained. The experiment is not integrated into the public baseline.
 
-[Upstream Mali render-pass lifetime backport](updates/20261225-starlet-mali-renderpass/README.md) records the adopted source patch, exact source prerequisites, regression tests and matched real-device combat improvement. The public build baseline is still distinct.
+[Upstream Mali render-pass lifetime backport](updates/20261225-starlet-mali-renderpass/README.md) records the adopted source patch, exact source prerequisites, regression tests and matched real-device combat improvement. The public build baseline is still distinct.\n\n## December 27 follow-up\n\n[Verified town-only direct vertex conversion cache](updates/20261227-town-direct-conversion/README.md) records the adopted source patch, prerequisites, tests and real-device town improvements. Combat retains the prior path.\n
