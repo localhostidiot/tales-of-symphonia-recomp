@@ -235,7 +235,9 @@ def main():
                 extra += "\nexport GCRT_PIXEL2=1"
             elif PORT == "tales":
                 extra += "\nexport TOS_PIXEL2_LABELS=1"
-        launcher = LAUNCH
+        # Tales already emits native 30 Hz scenes: the generic nonzero draw limiter
+        # rejects every other frame. The tested public default uses original cadence.
+        launcher = LAUNCH.replace("--draw-rate 30", "--draw-rate 0") if PORT == "tales" else LAUNCH
         for name, value in (("ROOT", root_line), ("TARGET", TARGET), ("DISC", disc),
                             ("CFG", cfg), ("EXTRA", extra)):
             launcher = launcher.replace("@" + name + "@", value)
