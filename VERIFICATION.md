@@ -1,0 +1,54 @@
+# Public source reconstruction verification
+
+This is a clean, self-translating ARM64 port from publicly pinned source and the player's local USA revision 0 GameCube discs (GQSEAF). No translated DOL/REL data, game assets, personal saves, shader caches, or private performance profile is required or distributed.
+
+## Reproduction
+
+On Ubuntu 24.04 x86-64 with the ARM64 development packages and cross-toolchain described in the README:
+
+    python3 tools/setup_port.py --disc ~/games/disc1.iso --disc2 ~/games/disc2.iso --output ~/tos-port-gkd --device gkd-pixel2 --arm64-prefix /usr --jobs 4
+    python3 tools/prepare.py --verify
+
+The package contains the compiled native runtime, the text config and a generated shell launcher; the game images in the private staged folder come only from the user's supplied files. Keep the staged directory private. Copy its contents to the games SD partition. Fresh installed data starts without a translated-code cache and without a shared save directory.
+
+Two independent fresh source checkouts at the same source revision and toolchain each fetched and verified these exact dependencies:
+
+- [Gekko Recomp](https://github.com/Producdevity/gekko-recomp): `d9e63cca2619129923ce924ae2c09bbf01cb3bf2`
+- [Starlet](https://github.com/Producdevity/starlet): `417a87a0c5a88b965336909499f6adc8f0f5bf78`
+- [SBC Port Overlay](https://github.com/Producdevity/sbc-port-overlay): `147129a3d0b4f3266b4a9627571ff6c5575440d8`
+- [zstd](https://github.com/facebook/zstd): `794ea1b0afca0f020f4e57b6732332231fb23c70`
+
+Both ARM64 builds linked all 126 steps with GCC 13.3.0, CMake 3.28.3, Ninja 1.11.1, SDL2 2.30.0 ARM64 development package and GLVND 1.7.0. Their executable bytes matched (SHA-256 `0addd3a58db0a100121e3530e28d29149d9c6f009c36b378bf5c85c0aabcb001`). The ELF is not published. Different compiler/SDK versions may produce different executable bytes.
+
+The preparation lock recorded the exact local patches and extra headers. The verifier rejected a deliberate extra-header mutation and accepted the restored exact source. The generated executable's cache test cold-translated 3,576 functions, then correctly reused the unchanged config's cache, and generated a fresh translation after a synthetic config-comment edit; all three runs exited normally. REL module-cache behavior remains unchanged.
+
+## Runtime correctness
+
+The initial clean public port cold-booted, but an option-label rendering problem and an indirect branch incorrectly classified as a function entry prevented meaningful late-game validation. The public correction uses the existing indexed-palette/immutable glyph safeguards adapted to the pinned renderer, and original control-flow boundary annotations. In the configuration, `function` supplies an original code interval and `skip` prevents the discovery algorithm from treating an address *inside* that interval as a standalone callable function. No original game instruction or event is replaced by these hints, and no undefined private runtime hooks or native replacement functions are imported.
+
+Game-free software checks:
+
+- Full Starlet fake-GLES renderer test suite passed. The inserted synthetic same-frame red→green→red CI4 texture mutation test fails against the old renderer and passes both corrected draw paths, restoring cached original colors without re-upload.
+- GKD controls mapping tests passed on host and ARM64 QEMU (face and shoulder labels, Z on R2, normal D-pad-to-analog with L2 held digital D-pad).
+- Config cache identity tests passed on host and ARM64 QEMU (same config stable, changed bytes and policy distinguish keys, missing config rejected).
+- The full corrected source was rebuilt independently twice, with byte-identical results as above.
+
+Re-run the synthetic controller and config tests after preparing:
+
+    g++ -std=c++17 -Igekko/third_party/starlet/include -Igekko/frontend/src tools/test_pixel2_controls.cpp gekko/third_party/starlet/src/host/pad.cpp -o /tmp/tos-controls-test
+    /tmp/tos-controls-test
+    g++ -std=c++17 -ffunction-sections -fdata-sections -Igekko/recompiler -Igekko/backend/include tools/test_config_key.cpp gekko/recompiler/a64_translate.cpp -Wl,--gc-sections -o /tmp/tos-config-key-test
+    /tmp/tos-config-key-test /tmp/tos-config-key-synthetic.txt
+    cmake -S gekko/third_party/starlet -B build-starlet-tests -G Ninja -DSTARLET_TESTS=ON -DSTARLET_GLES=ON -DCMAKE_BUILD_TYPE=Release
+    cmake --build build-starlet-tests --target starlet_gx_gles_renderer_tests -j4
+    ./build-starlet-tests/tests/gx/starlet_gx_gles_renderer_tests
+
+The desktop tests use synthetic inputs, not supplied game assets. Fake-GLES checks dispatch and texture-data behavior; it does not itself prove GPU rendering.
+
+## Real GKD Pixel 2 validation
+
+The byte-identical public source build was cold-translated using a local user-owned disc and scratch practice save, on a GKD Pixel 2 running ZyperOS 1.1.2. It booted the title/options/intro, with menu option labels restored. With corrected boundary hints, it then loaded a late-game Flanoir-area save, traversed the snowy world map, encountered and completed a real multi-enemy combat sequence with effects, victory UI, and returned to the world. This crosses the original `GXGetVtxAttrFmt` internal switch branch that had aborted. The private test save/captures and game files are not included.
+
+The current public limiter can halve already-native 30 FPS scenes to roughly 15 drawn FPS despite full game field cadence. The port targets 30 FPS, not claimed flat 30 FPS or otherwise equivalent performance to the private research build. A full playthrough, every transition, original disc swapping, all control combinations and every save path have not been validated in this public revision. Continue testing before relying on the port for a complete campaign.
+
+The upstream projects and original authors remain credited in [CREDITS.md](CREDITS.md). This verification concerns the self-contained public source pathway, not the separate PGO/cache-based private research builds.
