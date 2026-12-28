@@ -53,25 +53,7 @@ def prepared_tales():
     if not directory.exists():
         run(sys.executable, ROOT / "tools/prepare.py")
         return
-    pins = json.loads((ROOT / "dependencies.json").read_text())
-    for checkout, pin, patch in (
-        (directory, pins["gekko"], "gekko-port.patch"),
-        (directory / "third_party/starlet", pins["starlet"], "starlet-port.patch"),
-    ):
-        try:
-            rev = subprocess.check_output(
-                ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True).strip()
-        except subprocess.CalledProcessError:
-            fail("Incomplete dependency checkout. Use a fresh clone; nothing overwritten.")
-        if rev != pin:
-            fail(f"{checkout} differs from its pinned revision. Use a fresh clone.")
-        data = (ROOT / "patches" / patch).read_bytes().replace(b"\r\n", b"\n")
-        check = subprocess.run(
-            ["git", "-C", str(checkout), "apply", "--reverse", "--check", "-"],
-            input=data, capture_output=True)
-        if check.returncode:
-            fail(f"{checkout}: port patch not fully present. Use a fresh clone.")
-    print("Reusing pinned, patched dependency checkouts.")
+    run(sys.executable, ROOT / "tools/prepare.py", "--verify")
 
 def build(args):
     if platform.system() != "Linux":
@@ -86,13 +68,16 @@ def build(args):
         prepared_tales()
     else:
         run(sys.executable, ROOT / "tools/prepare.py")
-    build_dir = ROOT / "build-easy-arm64"
+    from hashlib import sha256
+    toolchain = args.toolchain or (None if native else ROOT / 'cmake/arm64-linux-gnu.cmake')
+    signature = (str(toolchain), str(args.arm64_prefix), platform.machine(), os.environ.get("CC", ""),
+                 os.environ.get("CXX", ""), os.environ.get("CFLAGS", ""), os.environ.get("CXXFLAGS", ""))
+    key = sha256(repr(signature).encode() + (toolchain.read_bytes() if toolchain else b"")).hexdigest()[:12]
+    build_dir = ROOT / ("build-easy-arm64-" + key)
     config = ["cmake", "-S", ROOT, "-B", build_dir, "-G", "Ninja",
               "-DCMAKE_BUILD_TYPE=Release"]
-    if args.toolchain:
-        config.append(f"-DCMAKE_TOOLCHAIN_FILE={args.toolchain}")
-    elif not native:
-        config.append(f"-DCMAKE_TOOLCHAIN_FILE={ROOT / 'cmake/arm64-linux-gnu.cmake'}")
+    if toolchain:
+        config.append(f"-DCMAKE_TOOLCHAIN_FILE={toolchain}")
     if args.arm64_prefix:
         config.append(f"-DPORT_ARM64_PREFIX={args.arm64_prefix}")
     run(*config)
