@@ -251,7 +251,7 @@ index 895211d..98057a7 100644
      case kAxEarlyHash: return create_ax(host, hash, options);
      case kAxWiiHash: return create_ax_wii(host, options);
 diff --git a/src/gx/gles/direct.cpp b/src/gx/gles/direct.cpp
-index d49461e..9023711 100644
+index d49461e..a0c2be2 100644
 --- a/src/gx/gles/direct.cpp
 +++ b/src/gx/gles/direct.cpp
 @@ -285,6 +285,16 @@ struct GlesDirect::Impl {
@@ -303,16 +303,56 @@ index d49461e..9023711 100644
      struct Run { StreamFormat format; std::uint32_t base = 0, vertices = 0; };
      // Converted indexed geometry resident in its own GL buffers; only the FIFO
      // bytes and source-span hashes stay on the CPU for validation.
-@@ -864,7 +898,7 @@ struct GlesDirect::Impl {
+@@ -848,7 +882,8 @@ struct GlesDirect::Impl {
+         if (vectors != latch) { latch = vectors; ++latch_revision; }
+     }
+     struct { bool valid = false; std::uint64_t bp = 0, segment = 0, frame = 0; const Program* program = nullptr;
+-             std::array<GLuint, 8> textures{}, samplers{}; std::array<std::uint64_t, 8> palettes{}; } last_textures;
++             std::array<GLuint, 8> textures{}, samplers{}; std::array<std::uint64_t, 8> palettes{};
++             std::array<std::shared_ptr<SmallImage>,8> glyphs{}; } last_textures;
+     // Palette contents a CI texture reads, as a generation; 0 for other formats.
+     static std::uint64_t palette_generation(const State& state, const TextureDescriptor& d) {
+         const auto bytes = palette_bytes(d.format);
+@@ -856,15 +891,35 @@ struct GlesDirect::Impl {
+         if (bytes && !state.palette_generation(d.palette_offset, bytes, generation)) return ~std::uint64_t{0};
+         return generation;
+     }
+-    bool same_palettes(const State& state, const Program& p) const {
++    static bool glyph_shape(const TextureDescriptor& d) {
++        return d.format == TextureFormat::ci4 && d.width == 24 && d.height == 24;
++    }
++    static bool same_palette(const State& state, const TextureDescriptor& d, std::uint64_t expected) {
++        const auto generation = palette_generation(state, d);
++        return generation != ~std::uint64_t{0} && generation == expected;
++    }
++    static bool same_glyph(const TextureDescriptor& d, MemoryReader& memory,
++                           const std::shared_ptr<SmallImage>& proof) {
++        if (!glyph_shape(d)) return true;
++        if (!proof || proof->source.empty() || proof->source.size() > 4096) return false;
++        const auto n = proof->source.size();
++        const auto view = memory.view(d.address, n);
++        if (view.data && view.size == n)
++            return std::memcmp(view.data, proof->source.data(), n) == 0;
++        std::uint8_t bytes[4096];
++        return memory.copy(d.address, bytes, n) && std::memcmp(bytes, proof->source.data(), n) == 0;
++    }
++    bool same_palettes(const State& state, const Program& p, MemoryReader& memory) const {
+         const auto planned = state_view(last_state.index);
+         for (unsigned map = 0; map < 8; ++map) if (p.plan->maps & (1u << map))
+-            if (palette_generation(state, planned.textures[map]) != last_textures.palettes[map]) return false;
++            if (!same_palette(state, planned.textures[map], last_textures.palettes[map]) ||
++                !same_glyph(planned.textures[map], memory, last_textures.glyphs[map])) return false;
+         return true;
      }
      struct { bool valid = false; std::uint64_t segment = 0, frame = 0; const Program* program = nullptr;
               std::uint32_t state = 0; std::array<GLuint, 8> textures{}, samplers{}; bool expanded = false;
 -             std::uint32_t options = 0; } batch;
-+             std::uint32_t options = 0; std::array<std::uint64_t, 8> palettes{}; } batch;
++             std::uint32_t options = 0; std::array<std::uint64_t, 8> palettes{};
++             std::array<std::shared_ptr<SmallImage>,8> glyphs{}; } batch;
      std::uint32_t append_block(const void* data, std::size_t bytes, std::size_t declared) {
          const auto offset = (uniforms.size() + uniform_alignment - 1) / uniform_alignment * uniform_alignment;
          uniforms.resize(offset + bytes);
-@@ -1002,7 +1036,8 @@ struct GlesDirect::Impl {
+@@ -1002,7 +1057,8 @@ struct GlesDirect::Impl {
                  for (auto& op : pending) op();
                  for (auto& op : retiring) op();
                  for (const auto& p : programs) if (p->name) glDeleteProgram(p->name);
@@ -322,7 +362,7 @@ index d49461e..9023711 100644
                  for (const auto& s : samplers) glDeleteSamplers(1, &s.second);
                  for (const auto& c : copies) { glDeleteFramebuffers(1, &c.second.framebuffer); glDeleteTextures(1, &c.second.texture); }
                  for (const auto& c : shadowed) { glDeleteFramebuffers(1, &c.framebuffer); glDeleteTextures(1, &c.texture); }
-@@ -1407,14 +1442,9 @@ struct GlesDirect::Impl {
+@@ -1407,14 +1463,9 @@ struct GlesDirect::Impl {
          samplers.emplace_back(key, name);
          return name;
      }
@@ -340,7 +380,7 @@ index d49461e..9023711 100644
              sync_stats::Task timed("seg: texture upload");
              const auto& levels = image->levels();
              glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, name);
-@@ -1429,8 +1459,18 @@ struct GlesDirect::Impl {
+@@ -1429,12 +1480,23 @@ struct GlesDirect::Impl {
              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(levels.size() - 1));
          });
@@ -360,7 +400,13 @@ index d49461e..9023711 100644
          const auto& last = levels.back();
          entry.source_bytes = last.source_offset + last.source_size;
      }
-@@ -1445,6 +1485,7 @@ struct GlesDirect::Impl {
+-    GLuint texture(const State& state, unsigned map, const TextureDescriptor& d, MemoryReader& memory, TextureCmprModel cmpr) {
++    GLuint texture(const State& state, unsigned map, const TextureDescriptor& d, MemoryReader& memory, TextureCmprModel cmpr, std::shared_ptr<SmallImage>* glyph = nullptr) {
++        if (glyph) glyph->reset();
+         ++stats.texture_lookups;
+         TextureKey key;
+         key.address = d.address; key.image = d.bp_words[2];
+@@ -1445,6 +1507,7 @@ struct GlesDirect::Impl {
              for (unsigned lod = 0; lod <= last; ++lod) { ++count; if (width == 1 && height == 1) break; width = std::max(1u, width / 2); height = std::max(1u, height / 2); }
              key.levels = count;
          } else key.levels = 1;
@@ -368,28 +414,28 @@ index d49461e..9023711 100644
          if (const auto bytes = palette_bytes(d.format)) {
              key.palette = d.bp_words[6];
              // Unloaded 32-byte chunks hash as a marker; decoding rejects any that are referenced.
-@@ -1452,6 +1493,8 @@ struct GlesDirect::Impl {
+@@ -1452,6 +1515,8 @@ struct GlesDirect::Impl {
              for (std::size_t chunk = 0; chunk < bytes / 32; ++chunk)
                  scratch[bytes + chunk] = state.read_palette(d.palette_offset + chunk * 32, scratch.data() + chunk * 32, 32);
              key.palette_hash = hash_bytes(scratch.data(), scratch.size());
-+            if (limits.reuse_small_textures && (d.format == TextureFormat::ci4 || d.format == TextureFormat::ci8))
++            if ((limits.reuse_small_textures || glyph_shape(d)) && (d.format == TextureFormat::ci4 || d.format == TextureFormat::ci8))
 +                small_palette.assign(scratch.begin(), scratch.end());
          }
          if (d.format == TextureFormat::cmpr) key.model = cmpr;
          composing.clear();
-@@ -1462,7 +1505,10 @@ struct GlesDirect::Impl {
+@@ -1462,7 +1527,10 @@ struct GlesDirect::Impl {
          Texture* entry = nullptr;
          const auto range = texture_index.equal_range(key_hash);
          for (auto it = range.first; it != range.second; ++it) if (it->second->key == key) { entry = it->second; break; }
 -        auto content = [&](Texture& t) {
 +        const std::size_t decoded_bytes = std::size_t(d.width) * d.height * 4;
-+        const bool small = limits.reuse_small_textures && key.levels == 1 && decoded_bytes <= 16384 &&
++        const bool small = (limits.reuse_small_textures || glyph_shape(d)) && key.levels == 1 && decoded_bytes <= 16384 &&
 +                           (!palette_bytes(d.format) || d.format == TextureFormat::ci4 || d.format == TextureFormat::ci8);
 +        auto source = [&](Texture& t) {
              ByteView view = memory.view(d.address, t.source_bytes);
              if (!view.data || view.size != t.source_bytes) {
                  scratch.resize(t.source_bytes);
-@@ -1470,6 +1516,10 @@ struct GlesDirect::Impl {
+@@ -1470,6 +1538,10 @@ struct GlesDirect::Impl {
                  view = {scratch.data(), scratch.size()};
                  t.pointer = nullptr;
              } else t.pointer = view.data;
@@ -400,7 +446,7 @@ index d49461e..9023711 100644
              stats.texture_hash_bytes += view.size;
              return hash_bytes(view.data, view.size);
          };
-@@ -1520,6 +1570,74 @@ struct GlesDirect::Impl {
+@@ -1520,39 +1592,120 @@ struct GlesDirect::Impl {
              return true;
          };
          auto decode = [&](Texture& t) {
@@ -475,9 +521,25 @@ index d49461e..9023711 100644
              const auto captured = capture_texture(state, static_cast<std::uint8_t>(map), memory, cmpr, {}, nullptr);
              if (!captured) throw std::runtime_error(captured.message);
              upload(t, captured.snapshot);
-@@ -1535,6 +1653,14 @@ struct GlesDirect::Impl {
-                     const auto hash = content(*entry);
-                     if (hash != entry->content) {
+             t.content = content(t);
+         };
+         if (entry) {
+-            if (limits.verify_textures || entry->validated != frame) {
+-                const auto generation = generation_of(*entry);
+-                const bool full = limits.verify_textures || !generation || entry->volatile_data || generation != entry->generation ||
++            if (limits.verify_textures || glyph_shape(d) || entry->validated != frame) {
++                const auto generation = glyph_shape(d) ? 0 : generation_of(*entry);
++                const bool full = glyph_shape(d) || limits.verify_textures || !generation || entry->volatile_data || generation != entry->generation ||
+                                   ((frame + (entry->key_hash & 15)) & 15) == 0;
+                 if (full) {
+                     ++stats.texture_validations;
+-                    const auto hash = content(*entry);
+-                    if (hash != entry->content) {
++                    const auto view = source(*entry);
++                    stats.texture_hash_bytes += view.size;
++                    const auto hash = hash_bytes(view.data, view.size);
++                    if (hash != entry->content || (glyph_shape(d) && entry->small &&
++                        (entry->small->source.size() != view.size || std::memcmp(entry->small->source.data(),view.data,view.size) != 0))) {
                          ++stats.texture_mutations;
 +                        if (limits.reuse_small_textures && std::getenv("TOS_QA_TEXTURE_LOG_TEST_KEYS")) {
 +                            static std::set<std::uint64_t> sampled;
@@ -490,15 +552,29 @@ index d49461e..9023711 100644
                          if (generation && generation == entry->generation) entry->volatile_data = true;
                          if (!update_rows(*entry, hash)) decode(*entry);
                      }
-@@ -1544,6 +1670,7 @@ struct GlesDirect::Impl {
+-                    entry->generation = generation_of(*entry);
++                    entry->generation = glyph_shape(d) ? 0 : generation_of(*entry);
+                 }
+                 entry->validated = frame;
              }
          } else {
              auto created = std::make_unique<Texture>();
 +            if (palette_bytes(d.format)) ++stats.qa_texture_new_paletted;
              created->key = key; created->key_hash = key_hash;
              decode(*created);
-             created->generation = generation_of(*created);
-@@ -2211,6 +2338,7 @@ struct GlesDirect::Impl {
+-            created->generation = generation_of(*created);
++            created->generation = glyph_shape(d) ? 0 : generation_of(*created);
+             created->validated = frame;
+             entry = created.get();
+             textures.push_back(std::move(created));
+             texture_index.emplace(key_hash, entry);
+         }
+         entry->used = ++sequence; entry->segment = segment;
++        if (glyph && glyph_shape(d)) *glyph = entry->small;
+         const auto name = composing.empty() ? entry->name : compose(entry->name, entry->content, d);
+         evict_textures();
+         return name;
+@@ -2211,6 +2364,7 @@ struct GlesDirect::Impl {
          publish();
      }
      void evict_textures() {
@@ -506,7 +582,7 @@ index d49461e..9023711 100644
          while (textures.size() > limits.textures || stats.texture_bytes > limits.texture_bytes) {
              const bool in_use_fits = textures.size() <= limits.textures && stats.texture_bytes <= limits.texture_bytes_in_use;
              if (in_use_fits && textures_in_use == frame) return;
-@@ -2221,9 +2349,11 @@ struct GlesDirect::Impl {
+@@ -2221,9 +2375,11 @@ struct GlesDirect::Impl {
              if ((*oldest)->validated + 1 >= frame && in_use_fits) { textures_in_use = frame; return; }
              const auto range = texture_index.equal_range((*oldest)->key_hash);
              for (auto it = range.first; it != range.second; ++it) if (it->second == oldest->get()) { texture_index.erase(it); break; }
@@ -519,7 +595,7 @@ index d49461e..9023711 100644
              textures_changed();
          }
      }
-@@ -2985,16 +3115,30 @@ struct GlesDirect::Impl {
+@@ -2985,16 +3141,32 @@ struct GlesDirect::Impl {
              if (status.error == DrawError::guard_band && misses_scissor(state, draw, memory)) { ++stats.culled_draws; return true; }
              throw std::runtime_error(status.message);
          }
@@ -533,7 +609,8 @@ index d49461e..9023711 100644
 +        // changing the draw's register-derived plan. Validate palette contents before reusing bindings.
 +        if (bindings_current) {
 +            for (unsigned map = 0; map < 8; ++map) if (p->plan->maps & (1u << map)) {
-+                if (palette_generation(state, planned.textures[map]) != batch.palettes[map]) {
++                if (!same_palette(state, planned.textures[map], batch.palettes[map]) ||
++                    !same_glyph(planned.textures[map], memory, batch.glyphs[map])) {
 +                    bindings_current = false;
 +                    break;
 +                }
@@ -543,18 +620,35 @@ index d49461e..9023711 100644
              std::array<GLuint, 8> names{}, samplers_used{};
 -            const auto planned = state_view(planned_index);
 +            std::array<std::uint64_t, 8> palettes{};
++            std::array<std::shared_ptr<SmallImage>,8> glyphs{};
              for (unsigned map = 0; map < 8; ++map) if (p->plan->maps & (1u << map)) {
-                 names[map] = texture(state, map, planned.textures[map], memory, cmpr);
+-                names[map] = texture(state, map, planned.textures[map], memory, cmpr);
++                names[map] = texture(state, map, planned.textures[map], memory, cmpr, &glyphs[map]);
                  samplers_used[map] = sampler(planned.textures[map].sampler);
 +                palettes[map] = palette_generation(state, planned.textures[map]);
              }
              batch = {true, segment, frame, p, planned_index, names, samplers_used, expanded,
 -                     batched_zero_alpha_exact(*p->plan, planned.raster_state) ? batched_zero_alpha : 0u};
-+                     batched_zero_alpha_exact(*p->plan, planned.raster_state) ? batched_zero_alpha : 0u, palettes};
++                     batched_zero_alpha_exact(*p->plan, planned.raster_state) ? batched_zero_alpha : 0u, palettes, glyphs};
          }
          // Batched programs read no position or normal matrix, and only the material lanes of
          // channels with a register material: blocks that differ elsewhere are shared.
-@@ -3751,6 +3895,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
+@@ -3175,10 +3347,11 @@ struct GlesDirect::Impl {
+         }
+         const auto planned = state_view(last_state.index);
+         if (limits.verify_textures || !(last_textures.valid && last_textures.bp == state.bp_revision() &&
+-              last_textures.segment == segment && last_textures.frame == frame && last_textures.program == &p)) {
+-            last_textures.textures.fill(0); last_textures.samplers.fill(0);
++              last_textures.segment == segment && last_textures.frame == frame && last_textures.program == &p &&
++              same_palettes(state, p, memory))) {
++            last_textures.textures.fill(0); last_textures.samplers.fill(0); last_textures.glyphs.fill(nullptr);
+             for (unsigned map = 0; map < 8; ++map) if (p.plan->maps & (1u << map)) {
+-                last_textures.textures[map] = texture(state, map, planned.textures[map], memory, cmpr);
++                last_textures.textures[map] = texture(state, map, planned.textures[map], memory, cmpr, &last_textures.glyphs[map]);
+                 last_textures.samplers[map] = sampler(planned.textures[map].sampler);
+                 last_textures.palettes[map] = palette_generation(state, planned.textures[map]);
+             }
+@@ -3751,6 +3924,8 @@ unsigned GlesDirect::link_internal(const std::vector<std::uint32_t>& words, cons
      return impl_->link_internal(words, vertex, fragment);
  }
  void GlesDirect::flush() { impl_->flush(); }
@@ -838,7 +932,7 @@ index a129c9c..e80594e 100644
      if (geteuid() == 0) {
          std::printf("card: running as root, skipping the read-only folder case\n");
 diff --git a/tests/gx/gles/renderer_tests.cpp b/tests/gx/gles/renderer_tests.cpp
-index e1ac555..deeff73 100644
+index e1ac555..e97c71a 100644
 --- a/tests/gx/gles/renderer_tests.cpp
 +++ b/tests/gx/gles/renderer_tests.cpp
 @@ -736,6 +736,61 @@ void large_texture_working_set() {
@@ -903,7 +997,45 @@ index e1ac555..deeff73 100644
  void direct_draw_path() {
      GlesRenderer renderer; Fixture f; const auto command=f.command();
      const auto before=fake::draws;
-@@ -3311,7 +3366,7 @@ int main() {
+@@ -1592,6 +1647,37 @@ void copy_clear_invalidation() {
+     check(copy(640, 456, true, true, true, false).empty(), "colour stays while its alpha is kept");
+     check(renderer.stats().invalidations == 2, "invalidations are counted");
+ }
++void direct_same_frame_glyph_mutation() {
++    for(bool batched : {true,false}) {
++        GlesLimits limits; limits.direct.shading=DirectShading::fast;
++        GlesRenderer renderer(limits); Fixture f;
++        if(!batched) f.xf(0x1040,1u<<2);
++        f.memory.bytes.assign(288,0x11);
++        std::vector<std::uint8_t> palette(32,0);
++        palette[2]=0xf8; palette[3]=0; // index 1 red
++        palette[4]=0x07; palette[5]=0xe0; // index 2 green
++        check(bool(f.decoder.load_tlut((1u<<10)|1u,{palette.data(),palette.size()})),"first glyph palette");
++        f.bp(0x9b,1u|(1u<<10));
++        f.bp(0x8b,23u|(23u<<10)|(8u<<20)); // 24x24 CI4 font scratch texture
++        const auto c=f.command();
++        renderer.draw_direct(f.decoder.state(),c,f.memory); renderer.wait_until_idle();
++        check(renderer.stats().direct.texture_uploads==1 && fake::draw_first==255,"initial red glyph uploaded");
++        const auto before=renderer.stats().direct;
++        std::fill(f.memory.bytes.begin(),f.memory.bytes.end(),0x22);
++        renderer.draw_direct(f.decoder.state(),c,f.memory);
++        renderer.draw_direct(f.decoder.state(),c,f.memory);
++        renderer.wait_until_idle();
++        auto s=renderer.stats().direct;
++        check(s.submissions==before.submissions+1,"updated glyph draws with a new binding");
++        check(s.texture_mutations==before.texture_mutations+1 && fake::draw_first==0,"same-frame glyph source mutation detected (green replaces red)");
++        check(s.texture_uploads==before.texture_uploads+1,"changed glyph uploaded exactly once");
++        const auto n=s.texture_uploads;
++        std::fill(f.memory.bytes.begin(),f.memory.bytes.end(),0x11);
++        renderer.draw_direct(f.decoder.state(),c,f.memory);renderer.wait_until_idle();
++        check(renderer.stats().direct.texture_mutations==s.texture_mutations+1 && fake::draw_first==255,"same-frame original red glyph restored");
++        check(renderer.stats().direct.texture_uploads==n,"unchanged original image reused from glyph cache");
++    }
++}
+ void direct_batched_draws() {
+     GlesLimits limits; limits.direct.shading = DirectShading::fast;
+     GlesRenderer renderer(limits); Fixture f; const auto command = f.command();
+@@ -3311,7 +3397,7 @@ int main() {
          validation_precedes_mutation();
          warm_shader_validation(); rgb8_replacement_boundary(); clear_boundary(); waiting_clears(); efb_layout_boundary();
          display_copy_boundary(); repeated_presentation();
@@ -912,3 +1044,11 @@ index e1ac555..deeff73 100644
          rejected_program_skips_draws();
          unready_program_policy();
          program_reuse_across_tev_colours();
+@@ -3329,6 +3415,7 @@ int main() {
+     copy_clear_invalidation();
+     merged_copies();
+     strip_copy_runs(); strip_tiles();
++        direct_same_frame_glyph_mutation();
+         direct_batched_draws();
+         direct_batched_normals();
+         direct_batch_merging();

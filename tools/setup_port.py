@@ -233,6 +233,8 @@ def main():
             extra += "\nexport SDL_GAMECONTROLLERCONFIG='19000000010000000221000000010000,gkd_pixel2_joypad,a:b0,b:b1,x:b3,y:b2,back:b8,start:b9,leftshoulder:b4,rightshoulder:b5,dpup:b10,dpdown:b11,dpleft:b12,dpright:b13,lefttrigger:b6,righttrigger:b7,-lefty:b10,+lefty:b11,-leftx:b12,+leftx:b13,crc:d243,platform:Linux,'"
             if PORT == "pk":
                 extra += "\nexport GCRT_PIXEL2=1"
+            elif PORT == "tales":
+                extra += "\nexport TOS_PIXEL2_LABELS=1"
         launcher = LAUNCH
         for name, value in (("ROOT", root_line), ("TARGET", TARGET), ("DISC", disc),
                             ("CFG", cfg), ("EXTRA", extra)):

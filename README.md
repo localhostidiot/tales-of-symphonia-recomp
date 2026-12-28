@@ -4,7 +4,7 @@ An unofficial, source-only GameCube port project for Linux ARM64 handhelds, prim
 
 **Upstream credits:** [Producdevity / Gekko Recomp](https://github.com/Producdevity/gekko-recomp) and [Starlet](https://github.com/Producdevity/starlet) provide the core recompiler and runtime. Development and handheld testing guidance comes from [SBC Handheld Development Skill](https://github.com/Producdevity/sbc-handheld-development-skill). The controller overlay work builds on [SBC Port Overlay](https://github.com/Producdevity/sbc-port-overlay). See [full credits and research references](CREDITS.md).
 
-**Experimental / not a finished release.** Attempts to maintain a flat 30 FPS while preserving original game timing. Full speed and smooth rendering are not guaranteed in every scene; heavy combat and transitions can still drop frames. The source baseline below is not byte-identical to the private optimized build; separate source and findings are archived under [research](research/README.md).
+**Experimental / not a finished release.** Attempts to maintain a flat 30 FPS while preserving original game timing. Full speed and smooth rendering are not guaranteed in every scene; heavy combat and transitions can still drop frames. This public, self-translating build does not need any private game-derived cache or profile. Separate experiments and historical private build findings are archived under [research](research/README.md); these are not represented as reproduced optimizations.
 
 ## Quick start (own disc images)
 
@@ -12,11 +12,11 @@ You only need your own USA revision 0 ISO(s) and an ARM64 Linux development envi
 
     python3 tools/setup_port.py --disc ~/games/disc1.iso --disc2 ~/games/disc2.iso --output ~/tos-port --device gkd-pixel2
 
-Disc 2 is optional if you only want to start the game. On an x86-64 computer, add `--arm64-prefix /path/to/target/development/prefix` after installing an AArch64 cross compiler and SDL2/GLES target development headers and libraries; or use `--toolchain /path/to/toolchain.cmake`. The shipped toolchain expects `include/SDL2`, `include/GLES3` and `lib/aarch64-linux-gnu` under that prefix. Use a sysroot compatible with the handheld, not your PC's libraries. If you have already built **this public baseline**, add `--runtime /path/to/tales-symphonia` to skip building. Add `--check` to validate the files before copying.
+Disc 2 is optional if you only want to start the game. On an x86-64 computer, add `--arm64-prefix /path/to/target/development/prefix` after installing an AArch64 cross compiler and SDL2/GLES target development headers and libraries; or use `--toolchain /path/to/toolchain.cmake`. See the verified Ubuntu cross-build configuration below. The shipped toolchain expects `include/SDL2`, `include/GLES3` and `lib/aarch64-linux-gnu` under that prefix. Use a sysroot compatible with the handheld, not your PC's libraries. If you have already built **this public baseline**, add `--runtime /path/to/tales-symphonia` to skip building. Add `--check` to validate the files before copying.
 
 Copy the **contents of the new staging directory** `~/tos-port` to your games SD partition root. For ZyperOS the resulting paths are `Roms/Ports/Tales of Symphonia.sh` and `Roms/Ports/tales-symphonia/`. For muOS use `--device rg28xx`: the launcher is under `ROMS/PORTS/` and data under root `ports/tales-symphonia/`. For PaperPlane use `--device rg28xx --layout paperplane` (both under `Roms/PORTS/`). Generic targets use a `Ports/` staging folder; copy its contents to your configured port directory. The launcher resolves the data path relative to itself. Select **Tales of Symphonia** in Ports. First launch builds game code from your own ISO locally. The script checks game ID, revision, disc number, full ISO size and ARM64 ELF header; it refuses existing outputs and never overwrites installed games or saves. The separately documented RG28XX remap research patch is not automatically integrated into this public baseline.
 
-No game files are fetched from the internet. Keep the staged directory private. Full hardware playthrough and automatic swapping on this exact baseline remain unverified.
+No game files are fetched from the internet. Keep the staged directory private. A complete hardware playthrough and actual automatic disc swapping have not yet been verified on this public build.
 
 ## What you need
 
@@ -37,13 +37,21 @@ On an ARM64 Linux development system with the SDL2/GLES development packages ins
     # Copy your own raw ISO files into local/disc1.iso and local/disc2.iso.
     ./run.sh
 
-The source dependencies are pinned in [dependencies.json](dependencies.json); the prepare script fetches upstream code, applies the earlier port's two source patches and copies its additional headers. It never downloads discs. The launch script checks the disc header and retains saves and translation caches outside the repository. The original game clock is locked independently of a maximum 30 rendered frames per second. Use an appropriate SDL2/GLES display/audio setup. For cross-compilation, pass -DCMAKE_TOOLCHAIN_FILE=/path/to/toolchain.cmake and point CMake's SDL2 and GLES include/library options at the target sysroot; do not use host libraries.
+The source dependencies are pinned in [dependencies.json](dependencies.json); the prepare script fetches upstream code, applies the two source patches and copies the additional headers. It verifies the Gekko, Starlet, SBC overlay and zstd revisions, and records the exact patched state and header hashes so subsequent builds reject unexpected modifications. Cross-build folders are isolated by the toolchain and target prefix. It never downloads discs. The launch script checks the disc header and retains saves and translation caches outside the repository. The original game clock is locked independently of a maximum 30 rendered frames per second. Use an appropriate SDL2/GLES display/audio setup. For cross-compilation, pass -DCMAKE_TOOLCHAIN_FILE=/path/to/toolchain.cmake and point CMake's SDL2 and GLES include/library options at the target sysroot; do not use host libraries.
 
-For a GKD Ports package, place the locally built runtime, config and launcher in a game directory in Ports. Supply your own local discs, keep the save and cache directories writable, and use a single launch entry. The research launcher documents the tested GKD controller map and stock clock/thermal safeguards. It is not a ready-to-deploy public release.
+### Verified x86-64 Ubuntu 24.04 cross-build
+
+With Ubuntu's arm64 package architecture enabled and its ARM package sources configured, install `g++-aarch64-linux-gnu gcc-aarch64-linux-gnu libsdl2-dev:arm64 libgles-dev:arm64 libegl-dev:arm64`, plus the standard Git/CMake/Ninja/Python build tools above. With those packages installed under `/usr`, the single command is:
+
+    python3 tools/setup_port.py --disc ~/games/disc1.iso --disc2 ~/games/disc2.iso --output ~/tos-port --device gkd-pixel2 --arm64-prefix /usr
+
+This was built with GCC 13.3, CMake 3.28.3, Ninja 1.11.1, SDL2 2.30.0 development libraries and GLVND 1.7.0 on Ubuntu 24.04. The target uses its own system SDL2/GLES libraries at runtime. For an alternative SDK, use the matching target sysroot/toolchain. Do not copy host libraries to the device.
+
+The source patches include the GKD face-label mapping (A/B/X/Y), L/R on L1/R1 respectively, Z on R2, D-pad as analog movement normally and digital D-pad while holding L2. The short-A latch retains one real tap at the next retrace; it does not trigger dialogue itself. The generic and RG28XX mappings remain separate. Select the appropriate device flag.
 
 ## Performance and supported handhelds
 
-Attempts to maintain a flat **30 FPS**. The original game clock and the number of rendered frames are separate, and heavy scenes can run below the target. Both discs and automatic switching, saving and reloading, controller input, original hit detection, graphics and movie timing have been tested on the private GKD Pixel 2 build. Detailed measurements, caveats and historical experiments are available in the [research notes](research/README.md).
+Attempts to maintain a flat **30 FPS**. The original game clock and the number of rendered frames are separate, and heavy scenes can run below the target. Historical tests of both discs, automatic switching, saving and reloading, controller input, original hit detection, graphics and movie timing were performed on a separate local optimized GKD Pixel 2 build. They should not be interpreted as full-playthrough validation of the public build. Detailed measurements, caveats and historical experiments are available in the [research notes](research/README.md).
 
 The port has also been playtested on an **Anbernic RG28XX running muOS**. A device-specific controller overlay adds individual A/B/X/Y/L/R/Z remapping, persistent D-pad/analog selection with L2 as the alternate mode, and a clean Quit Game action. The final update was installed on the RG28XX card and validated with host/ARM64 tests; its final physical control behavior awaits the owner's confirmation. No RG28XX performance numbers are claimed. See [RG28XX controller overlay source and validation](research/updates/20261225-rg28xx-controller-overlay/README.md). The established GKD configuration is unchanged.
 
@@ -53,6 +61,8 @@ The core technology is the work of Producdevity and the upstream Gekko Recomp/St
 
 ## Source export validation
 
-The pinned baseline patches applied cleanly, and the source-only baseline cross-compiled and linked successfully as an AArch64 ELF with GCC 13 using the local SDL2/GLES target sysroot (126 build steps). The disc header checker passed synthetic valid and invalid header tests. The exported baseline has not been run on a handheld, and the separate research overrides are not yet integrated into this baseline.
+The baseline was rebuilt from a fresh GitHub clone, with all four pinned dependencies freshly fetched and the player's original discs supplied locally. The ARM64 executable linked from 126 build steps and the unmodified public setup script staged both raw ISO headers successfully. On the physical GKD Pixel 2, the baseline cold-translated 3,611 discovered functions into a new private cache, rendered the title/new-game options/intro and exited normally after a bounded 100-second test. Blank option labels were observed during this run, so this was not a completed graphics or gameplay validation.
 
-Latest follow-ups: [December 24 input and audio safeguard research](research/updates/20261224-input-audio/README.md) and [transition audio recovery, repeated disc switching and memory-card retry](research/updates/20261224-transition-recovery/README.md), for the GKD Pixel 2. Original sample rate and game timing are retained. No game content is shipped.
+The subsequent public source correction backports the tested indexed texture palette and exact 24×24 CI4 glyph mutation validation to both direct renderer paths. The fake-GLES host suite passes the same-address, same-frame red→green→red regression, including restoration of the original image without re-upload, and its earlier regressions. The corrections do not ship game content. Hardware confirmation is pending; no claim of a full playthrough.
+
+This demonstrates a clean source-to-local-install path, not byte-for-byte reproduction of older private PGO builds. For further work see [December 24 input and audio safeguards](research/updates/20261224-input-audio/README.md), [transition recovery research](research/updates/20261224-transition-recovery/README.md), and [research history](research/README.md).
