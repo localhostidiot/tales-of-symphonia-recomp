@@ -1,0 +1,224 @@
+--- a/gekko/backend/modules.cpp
++++ b/gekko/backend/modules.cpp
+@@ -28,9 +28,56 @@
+     return enabled;
+ }
+ }
++
++namespace {
++unsigned menu_probe(gc_ctx* c, const char* edge) {
++    static const bool enabled=std::getenv("TOS_QA_MENU_PROBE")!=nullptr;
++    static const bool fix=std::getenv("TOS_QA_MENU_FORCE")!=nullptr;
++    if(!enabled&&!fix)return 256;
++    if(!((c->lr==0x812001a8u && gcrt::read32(0x812001a4u)==0x480060cdu) ||
++         (c->lr==0x812003bcu && gcrt::read32(0x812003b8u)==0x48005eb9u)))return 256;
++    if(gcrt::read32(0x81206270u)!=0x9421ffe0u || gcrt::read32(0x81206274u)!=0x7c0802a6u ||
++       gcrt::read32(0x812062b8u)!=0x88045564u || gcrt::read32(0x81206298u)!=0x880359c4u ||
++       gcrt::read32(0x812062e4u)!=0x880356d9u || gcrt::read32(0x81206334u)!=0xa0035710u)return 256;
++    const auto a=gcrt::read32(0x81206278u), b=gcrt::read32(0x81206290u);
++    if((a&0xffff0000u)!=0x3c800000u || (b&0xffff0000u)!=0x83c40000u)return 256;
++    const std::uint32_t slot=((a&65535u)<<16)+std::uint32_t(std::int16_t(b));
++    if((slot&3u)||slot<0x80000000u||slot>0x817ffffcu)return 256;
++    const auto obj=gcrt::read32(slot);
++    if((obj&3u)||obj<0x80000000u||obj>0x81800000u-0x159c5u)return 256;
++    const unsigned mode=gcrt::read8(obj+0x15564),flags=gcrt::read8(obj+0x159c4),
++        phase=gcrt::read8(obj+0x156d9),extra=gcrt::read16(obj+0x15710);
++    const std::uint64_t key=(std::uint64_t(mode)<<32)|(std::uint64_t(flags)<<24)|(std::uint64_t(phase)<<16)|extra;
++    static std::uint64_t last=~0ull;
++    static unsigned lines=0;
++    if(key!=last){
++        last=key;
++        if(enabled&&lines++<512)gcrt::log("TOS menu probe: t=%llu edge=%s mode=%u flags=%02x phase=%02x extra=%04x\n",
++              (unsigned long long)gcrt::now_ns(),edge,mode,flags,phase,extra);
++    }
++    return mode;
++}
++}
++namespace gcrt { bool qa_menu_force_marker(); void qa_menu_force_end(); }
+ extern "C" void wrap_TosBattleFrameTiming(gc_ctx* c,gc_func original){
++    const unsigned mode=menu_probe(c,"before");
++    static const bool fix=std::getenv("TOS_QA_MENU_FORCE")!=nullptr;
++    static unsigned last_mode=256, protect=0;
++    bool scope=false;
++    if(fix && mode!=256){
++        // Only the fingerprinted battle menu (+ two following normal-combat frames).
++        if(mode==7||mode==8)protect=2;
++        else if((last_mode==7||last_mode==8)&&mode==5)protect=2;
++        if(mode==7||mode==8||((mode==5)&&protect)){
++            scope=gcrt::qa_menu_force_marker();
++            if(mode==5&&protect)--protect;
++        }else protect=0;
++        last_mode=mode;
++    }else { last_mode=256; protect=0; }
++    struct End {bool active; ~End(){if(active)gcrt::qa_menu_force_end();}} end{scope};
+     if(tos_battle_catchup_enabled()) tos_battle_deadline.frame(gcrt::now_ns());
+     original(c); // No actor, collision, render path, or state is changed here.
++    menu_probe(c,"after");
+ }
+ extern "C" void wrap_TosBattleWaitTiming(gc_ctx* c,gc_func original){
+     if(tos_battle_catchup_enabled() && tos_battle_deadline.pending &&
+--- a/gekko/runtime/src/gx_starlet.cpp
++++ b/gekko/runtime/src/gx_starlet.cpp
+@@ -1,5 +1,8 @@
+ #include "gcrt/gx_starlet.hpp"
+ #include "world-cadence.hpp"
++#include <array>
++#include "starlet/gx/tev.hpp"
++#include "starlet/gx/indirect.hpp"
+ #include "gcrt/runtime.hpp"
+ #include "gcrt/sampler.hpp"
+
+@@ -89,8 +92,38 @@
+ constexpr std::uint32_t kDrawPass = 0x445000;
+ constexpr std::uint32_t kTownPass = 0x544E00;
+ constexpr std::uint32_t kTownEnd = 0x544E02;
+-
++constexpr std::uint32_t kMenuForce=0x4d4601,kMenuEnd=0x4d4602;
++
++
++// Test-only: observe complete-screen copy addresses without changing GX decisions.
++struct ScreenAudit {
++    struct Entry { std::uint32_t address=0; std::uint64_t raw=0,drawn=0,reported=0; bool live=false,skipped=false; };
++    std::array<Entry,32> entries{};
++    unsigned emitted=0;
++    void copy(std::uint32_t d,std::uint64_t n,bool drawn) {
++        Entry* e=nullptr;
++        for(auto& x:entries)if(x.live&&x.address==d){e=&x;break;}
++        if(!e)for(auto& x:entries)if(!x.live){e=&x;break;}
++        if(!e)return;
++        e->live=true;e->address=d;e->raw=n;e->skipped=!drawn;
++        if(drawn)e->drawn=n;
++    }
++    bool candidate(std::uint32_t d) const {
++        for(const auto& e:entries)if(e.live&&e.address==d&&e.skipped&&e.reported!=e.raw)return true;
++        return false;
++    }
++    void forget(std::uint32_t d) {for(auto& e:entries)if(e.live&&e.address==d)e={};}
++    void sample(std::uint32_t d,std::uint64_t n) {
++        for(auto& e:entries)if(e.live&&e.address==d&&e.skipped&&e.reported!=e.raw&&emitted<256){
++           e.reported=e.raw;++emitted;
++           log("TOS screen probe: t=%llu target=%08x sample=%llu skipped_producer=%llu previous_drawn=%llu age=%llu\n",
++              (unsigned long long)now_ns(),d,(unsigned long long)n,(unsigned long long)e.raw,
++              (unsigned long long)e.drawn,(unsigned long long)(e.drawn?n-e.drawn:0));
++        }
++    }
++};
+ struct Sink final : sg::CommandSink {
++    ScreenAudit screen_audit;
+     GxRenderer* renderer = nullptr;
+     bool skip_draws = false;
+     sg::Decoder* decoder = nullptr;
+@@ -99,11 +132,37 @@
+     DrawRate rate;
+     // A town marker owns at most the next actual display copy; restore on an unmatched end.
+     DrawRate before_town;
+-    bool town_pending=false; bool town_memo_pending=false;
++    bool town_pending=false; bool menu_pending=false;
++    bool drawing() const { return rate.drawing || menu_pending; }
++    bool town_memo_pending=false;
+
+     std::map<std::uint32_t, unsigned> copy_targets;
+     bool draw(const sg::State& state, const sg::Draw& d, sg::MemoryReader& memory) override {
+         ++stats.draws;
++        static const bool menu_probe=std::getenv("TOS_QA_MENU_PROBE")!=nullptr;
++        if(menu_probe && drawing() && screen_audit.emitted<256){
++            unsigned matched=0;
++            std::array<std::uint32_t,8> targets{};
++            for(unsigned map=0;map<8;++map){
++                const unsigned base=(map<4?0x80:0xa0)+map%4;
++                targets[map]=(state.bp(static_cast<std::uint8_t>(base+20))&0x00ffffffu)<<5;
++                if(screen_audit.candidate(targets[map]))matched|=1u<<map;
++            }
++            if(matched){
++                const auto tev=sg::capture_tev(state);
++                if(tev){
++                    const auto& pipe=tev.material->pipeline;
++                    const auto ind=sg::capture_indirect(state,pipe);
++                    if(ind){
++                        unsigned live=0;
++                        for(unsigned i=0;i<pipe.stage_count;++i)if(sg::tev_stage_samples(pipe,i))live|=1u<<pipe.stages[i].texture_map;
++                        for(unsigned i=0;i<4;++i)if(ind.snapshot->lookup_mask&(1u<<i))live|=1u<<ind.snapshot->lookups[i].map;
++                        for(unsigned map=0;map<8;++map)if((matched&live)&(1u<<map))
++                            screen_audit.sample(targets[map],stats.display_copies+1);
++                    }
++                }
++            }
++        }
+         static const bool log_copies = std::getenv("GCRT_GX_LOGCOPIES") != nullptr;
+         if (log_copies && !copy_targets.empty()) {
+             static std::map<std::string, unsigned> seen;
+@@ -135,7 +194,7 @@
+                 }
+             }
+         }
+-        if (renderer && !skip_draws && rate.drawing) { if (town_pending && town_memo_pending) { struct Scope { bool prior=sg::tos_direct_town_memo_scope; Scope(){sg::tos_direct_town_memo_scope=true;} ~Scope(){sg::tos_direct_town_memo_scope=prior;} } scope; renderer->draw(state,d,memory); } else if (sg::tos_direct_town_memo_scope) { struct Scope { Scope(){sg::tos_direct_town_memo_scope=false;} ~Scope(){sg::tos_direct_town_memo_scope=true;} } scope; renderer->draw(state,d,memory); } else renderer->draw(state,d,memory); }
++        if (renderer && !skip_draws && drawing()) { if (town_pending && town_memo_pending) { struct Scope { bool prior=sg::tos_direct_town_memo_scope; Scope(){sg::tos_direct_town_memo_scope=true;} ~Scope(){sg::tos_direct_town_memo_scope=prior;} } scope; renderer->draw(state,d,memory); } else if (sg::tos_direct_town_memo_scope) { struct Scope { Scope(){sg::tos_direct_town_memo_scope=false;} ~Scope(){sg::tos_direct_town_memo_scope=true;} } scope; renderer->draw(state,d,memory); } else renderer->draw(state,d,memory); }
+         return true;
+     }
+     bool invalidate_vertices() override { return true; }
+@@ -144,6 +203,8 @@
+     // its unused value 3. The hardware ignores the unused bits; anisotropy 3 samples as 4x.
+     bool filter_bp(const sg::State&, std::uint8_t address, std::uint32_t& value) override {
+         if (address == kDrawPassBp) {
++            if(value==kMenuForce){menu_pending=true;return false;}
++            if(value==kMenuEnd){menu_pending=false;return false;}
+             if ((value & ~1u) == kTownPass) {
+                 // Nested or repeated markers cannot retain an old pending scope.
+                 if(town_pending)rate=before_town;
+@@ -190,9 +251,17 @@
+         std::uint32_t source = (0x49u << 24) | state.bp(0x49), size = (0x4Au << 24) | state.bp(0x4A);
+         std::uint32_t stride = (0x4Du << 24) | (state.bp(0x4D) & 0x3FF);
+         std::uint32_t destination = (state.bp(0x4B) & 0x00FFFFFFu) << 5;
++        static const bool menu_probe=std::getenv("TOS_QA_MENU_PROBE")!=nullptr;
++        if(menu_probe && !(command&0x4000)){
++            const bool depth=(state.bp(0x43)&7)==3;
++            const auto plan=sg::plan_texture_copy(state,{source,size,stride,(0x52u<<24)|command,depth},clear);
++            if(!depth&&plan.width>=320&&plan.height>=224&&plan.format==6)
++                screen_audit.copy(destination,stats.display_copies+1,drawing());
++            else screen_audit.forget(destination);
++        }
+         if (command & 0x4000) {
+             ++stats.display_copies;
+-            if (rate.drawing) {
++            if (drawing()) {
+                 ++stats.drawn_frames;
+                 qa_drawn_frames.store(stats.drawn_frames, std::memory_order_relaxed);
+                 sg::DisplayCopy plan = sg::plan_display_copy(state, {source, size, stride, command & 3}, clear);
+@@ -200,9 +269,16 @@
+                 if (draw_gap_ns) last_drawn_xfb = destination;
+                 if (renderer) renderer->display_copy(plan, destination);
+             }
++            if(menu_pending){
++                static unsigned forced=0;
++                ++forced;
++                if(forced<=5||forced%120==0)log("TOS menu forced copy: %u raw=%llu\n",forced,(unsigned long long)stats.display_copies);
++                rate.set(true,now_ns());
++            }
++            menu_pending=false;
+             town_pending=false;town_memo_pending=false;
+             if (draw_gap_ns) rate.next_frame();
+-        } else if (rate.drawing) {
++        } else if (drawing()) {
+             ++stats.texture_copies;
+             // The SDK selects the Z24 pixel format just for depth copies.
+             bool depth = (state.bp(0x43) & 7) == 3;
+@@ -322,6 +398,19 @@
+ // QA world module only: independent 30-Hz cap. Use the existing in-stream private
+ // marker, with a non-draining GP-link guard so it never enters a guest-recorded display list.
+ bool qa_world_gp_linked();
++bool qa_menu_force_marker(){
++    if(draw_gap_ns!=1000000000ull/30||!qa_world_gp_linked())return false;
++    const auto value=kMenuForce;
++    for(const std::uint32_t byte:{0x61u,std::uint32_t(kDrawPassBp),value>>16,value>>8&0xff,value&0xff})
++        gc_gather_store(0xCC008000u,byte,1);
++    return true;
++}
++void qa_menu_force_end(){
++    if(draw_gap_ns!=1000000000ull/30||!qa_world_gp_linked())return;
++    const auto value=kMenuEnd;
++    for(const std::uint32_t byte:{0x61u,std::uint32_t(kDrawPassBp),value>>16,value>>8&0xff,value&0xff})
++        gc_gather_store(0xCC008000u,byte,1);
++}
+ int qa_world_draw_pass_at(std::uint64_t now) {
+     if(draw_gap_ns!=1000000000ull/30 || !qa_world_gp_linked())return -1;
+     static tos_port::WorldCadence cadence;

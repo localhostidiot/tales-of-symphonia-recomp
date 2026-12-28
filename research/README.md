@@ -33,3 +33,5 @@ The standalone public baseline is a starting point; this archive records later n
 ## December 27 follow-up
 
 [Verified town-only direct vertex conversion cache](updates/20261227-town-direct-conversion/README.md) records the adopted source patch, prerequisites, tests and real-device town improvements. Combat retains the prior path.
+
+[Battle menu transition rendering guard](updates/20261227-battle-menu-transition/README.md) records the deployed targeted candidate, source patch and hardware menu-test status; the exact intermittent flash still needs confirmation.
