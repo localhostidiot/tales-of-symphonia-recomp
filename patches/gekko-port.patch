@@ -11,7 +11,7 @@ index 3876b51..3a2cfa0 100644
  
  // Command line:
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index 1401fbe..17f13f8 100644
+index 1401fbe..d38b8a3 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -1,3 +1,4 @@
@@ -146,19 +146,35 @@ index 1401fbe..17f13f8 100644
          std::uint16_t b = pad.buttons;
          p.stick_x = static_cast<std::uint8_t>(128 + pad.stick_x);
          p.stick_y = static_cast<std::uint8_t>(128 + pad.stick_y);
-@@ -601,6 +658,11 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+@@ -581,7 +638,16 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+     }
+     std::uint8_t sha1[20];
+     std::vector<std::uint8_t> module_key = gcr::module_key(module_files);
+-    gcbe::source_sha1(dol, module_key, sha1);
++    std::string active_config = game.config ? game.config : "";
++    bool exact = game.exact_translation;
++    if (const char* qa_mixed = std::getenv("TOS_QA_MIXED_CFG")) {
++        active_config = qa_mixed;
++        exact = false;
++    }
++    auto source_key = module_key;
++    if (!game.symbols && (!module_key.empty() || !active_config.empty()) &&
++        !gcbe::append_config_key(active_config, exact, true, source_key, error)) return false;
++    gcbe::source_sha1(dol, source_key, sha1);
+     const std::string path = cache + "/" + std::string(reinterpret_cast<const char*>(header.data()), 6) + ".gcbe";
+     const bool cached = gcbe_cache_valid(path.c_str(), sha1, game.symbols ? 0 : GCBE_FLAG_DISCOVERED);
+     log("%s: translation cache %s in %.0f ms\n", game.title, cached ? "valid" : "stale", (now_ns() - opened) / 1e6);
+@@ -600,7 +666,8 @@ bool translated_program(SDL_Window* window, const GameInfo& game, const std::str
+         request.dol_bytes = std::move(dol);
          request.module_key = std::move(module_key);
          if (game.symbols) request.symbols = game.symbols;
-         if (game.config) request.config = game.config;
-+        request.exact = game.exact_translation;
-+        if (const char* qa_mixed = std::getenv("TOS_QA_MIXED_CFG")) {
-+            request.config = qa_mixed;
-+            request.exact = false;
-+        }
+-        if (game.config) request.config = game.config;
++        request.config = active_config;
++        request.exact = exact;
          request.out = path;
          std::atomic<std::size_t> done{0}, total{1};
          std::atomic<bool> finished{false};
-@@ -736,10 +798,22 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -736,10 +803,22 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      limits.efb.height = game.efb_height;
      if (game.queued_tasks) limits.queued_tasks = game.queued_tasks;
      limits.direct.shading = std::getenv("GCRT_SHADING_EXACT") ? sg::DirectShading::exact : sg::DirectShading::fast;
@@ -181,7 +197,7 @@ index 1401fbe..17f13f8 100644
      limits.direct.program_cache = cache;
      limits.direct.program_lists = {cache + "/programs.list"};
      // The port's list of the game's programs, prebuilt at first launch.
-@@ -835,6 +909,15 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -835,6 +914,15 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      static Stats stats;
      static bool sampling = false;
@@ -197,7 +213,7 @@ index 1401fbe..17f13f8 100644
      options.retrace = [&, seconds, capture, capture_every, profile, profile_from, profile_gx, profile_gl](std::uint32_t xfb,
                                                                                                             std::uint64_t field) {
          if (profile && !sampling && now_ns() - stats.start >= static_cast<std::uint64_t>(profile_from * 1e9)) {
-@@ -844,8 +927,19 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -844,8 +932,19 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              else sampler_start(1000);
              sampling = true;
          }
@@ -219,7 +235,7 @@ index 1401fbe..17f13f8 100644
          if (game.retrace) game.retrace(field);
          gx_flush();
          if (!capture.empty() && field % capture_every == 0) {
-@@ -893,6 +987,32 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -893,6 +992,32 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              const auto& s = gx_stats();
              std::uint64_t cpu = thread_cpu_ns();
              double secs = (now - stats.wall) / 1e9;
@@ -252,7 +268,7 @@ index 1401fbe..17f13f8 100644
              double frames = static_cast<double>(s.display_copies - stats.copies);
              const std::uint64_t gx_now = gx_cpu_ns;
              double gx_ms = (gx_now - stats.gx) / 1e6;
-@@ -925,6 +1045,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -925,6 +1050,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  (r.direct.geometry_misses - stats.gles.direct.geometry_misses) / f,
                  (r.direct.geometry_validated_bytes - stats.gles.direct.geometry_validated_bytes) / 1024.0 / f,
                  (ram_tracking_faults() - stats.faults) / f);
@@ -266,7 +282,7 @@ index 1401fbe..17f13f8 100644
              if (const auto misses = r.region_misses - stats.gles.region_misses)
                  log("snapshots: %.2f reads per frame outside the read-back region\n", misses / f);
              if (const auto unready = r.direct.unready_draws - stats.gles.direct.unready_draws)
-@@ -954,6 +1081,20 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -954,6 +1086,20 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      std::string error;
      // Input scripts and route plans count from the boot, after translation and shader preparation.
      pads.start = now_ns();
@@ -287,6 +303,69 @@ index 1401fbe..17f13f8 100644
      boot(options, error);
      log("%s: %s\n", game.title, error.c_str());
      return 1;
+diff --git a/recompiler/a64_translate.cpp b/recompiler/a64_translate.cpp
+index ff09377..6512754 100644
+--- a/recompiler/a64_translate.cpp
++++ b/recompiler/a64_translate.cpp
+@@ -6,6 +6,8 @@
+ #include "program.hpp"
+ 
+ #include <cstdio>
++#include <fstream>
++#include <iterator>
+ 
+ namespace gcbe {
+ 
+@@ -15,6 +17,21 @@ void source_sha1(const std::vector<std::uint8_t>& dol, const std::vector<std::ui
+     sha1(keyed.data(), keyed.size(), out);
+ }
+ 
++bool append_config_key(const std::string& path, bool exact, bool natives,
++                       std::vector<std::uint8_t>& key, std::string& error) {
++    static const char marker[] = "gcrt.discovered.config.v1";
++    key.insert(key.end(), marker, marker + sizeof marker);
++    key.push_back(exact);
++    key.push_back(natives);
++    if (!path.empty()) {
++        std::ifstream file(path, std::ios::binary);
++        if (!file) { error = "cannot open " + path; return false; }
++        key.insert(key.end(), std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
++        if (file.bad()) { error = "cannot read " + path; return false; }
++    }
++    return true;
++}
++
+ bool translate_files(const Request& request, Stats& stats, const Progress& progress, std::string& error) {
+     gcr::Image image;
+     if (!(!request.dol_bytes.empty() ? image.load_dol_bytes(request.dol_bytes, error)
+@@ -35,8 +52,11 @@ bool translate_files(const Request& request, Stats& stats, const Progress& progr
+     if (!gcr::build_program(image, symbols, config, po, program, error)) return false;
+     std::vector<std::uint8_t> blob;
+     if (!translate(program, options, blob, stats, progress, error)) return false;
+-    if (options.discovered && !request.module_key.empty())
+-        source_sha1(image.bytes(), request.module_key, reinterpret_cast<gcbe_header*>(blob.data())->dol_sha1);
++    if (options.discovered && (!request.module_key.empty() || !request.config.empty())) {
++        auto key = request.module_key;
++        if (!append_config_key(request.config, request.exact, request.natives, key, error)) return false;
++        source_sha1(image.bytes(), key, reinterpret_cast<gcbe_header*>(blob.data())->dol_sha1);
++    }
+     std::string temp = request.out + ".tmp";
+     std::FILE* f = std::fopen(temp.c_str(), "wb");
+     if (!f) {
+diff --git a/recompiler/a64_translate.hpp b/recompiler/a64_translate.hpp
+index 3dc3203..ce1fead 100644
+--- a/recompiler/a64_translate.hpp
++++ b/recompiler/a64_translate.hpp
+@@ -25,6 +25,9 @@ struct Request {
+ // The blob's source key (gcbe_cache_valid): SHA-1 of the DOL followed by the module key, so a
+ // disc without modules keeps the DOL's own hash and a launch need not read the modules to check it.
+ void source_sha1(const std::vector<std::uint8_t>& dol, const std::vector<std::uint8_t>& module_key, std::uint8_t out[20]);
++// Include exact-mode/options and the configuration contents in the discovered-code cache key.
++bool append_config_key(const std::string& path, bool exact, bool natives,
++                       std::vector<std::uint8_t>& key, std::string& error);
+ 
+ // Writes `out` atomically (temporary file, then rename).
+ bool translate_files(const Request& request, Stats& stats, const Progress& progress, std::string& error);
 diff --git a/recompiler/image.cpp b/recompiler/image.cpp
 index 2abe433..75cee0e 100644
 --- a/recompiler/image.cpp
