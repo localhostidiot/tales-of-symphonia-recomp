@@ -72,3 +72,17 @@ Use a native ARM64 development system by omitting the cross-toolchain and emulat
 A cold software-GLES ARM64 QEMU smoke with the user's own US revision 0 disc translated 3,576 original functions in a fresh local cache, booted GQSEAF, initialized the overlay, executed for 16 seconds and exited normally. No game captures, binaries, cache, saves or disc data are included. Software rendering is a startup smoke only, not a hardware FPS benchmark. Earlier actual GKD gameplay verification described above is of the prior public source version. The exact private optimized runtime and every scene in the new public integration have not been independently reproduced on handheld hardware.
 
 The earlier town-only memo and battle-transition guard remain separate research because they depend on positively identified title-specific local routing; the public build does not silently enable them. No uncertain game-derived implementation or profile is newly exported.
+
+### Mali render-pass integration
+
+The public source now also adapts the previously hardware-tested generic Starlet [e88b8a2](https://github.com/Producdevity/starlet/commit/e88b8a2572605581f276832807271dae6f62f925) render-pass optimization to the older public pin. A depth-free segment can retain an existing color/depth EFB render pass instead of needlessly switching to the color-only target. Fully overwritten snapshot outputs do not require loading old pixels. The attachment changes, clears, copies, peeks and context/viewport boundaries of the public renderer are retained; the public optional render-divisor path explicitly ends its pass before reattachment. Full-quality rendering remains the default.
+
+The complete fake-GLES renderer suite, including the upstream depth-free reuse/peek boundary and unread-snapshot tests, existing glyph/texture regressions and an added resize/reattach test, passed on the host. The ARM64 source candidate linked and cold-translated 3,576 functions from the player's own disc, booted and exited normally after a 16-second software-GLES smoke. The hardware results in the [December 25 research report](research/updates/20261225-starlet-mali-renderpass/README.md) apply to that distinct private production version; no FPS gain is claimed for this public adaptation without a new matched device run. This is generic renderer code, not a guest hook.
+
+To rerun the host fake-GLES checks:
+
+    cmake -S gekko/third_party/starlet -B build-gles-tests -G Ninja -DSTARLET_HOST=OFF -DSTARLET_GLES=ON -DSTARLET_TESTS=ON -DCMAKE_BUILD_TYPE=Release
+    cmake --build build-gles-tests --target starlet_gx_gles_renderer_tests -j4
+    ./build-gles-tests/tests/gx/starlet_gx_gles_renderer_tests
+
+The main port remains a standalone source build, with ordinary in-game card saves. No game-bearing runtime artifacts are tracked or distributed.
