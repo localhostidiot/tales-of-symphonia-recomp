@@ -235,6 +235,8 @@ def main():
                 extra += "\nexport GCRT_PIXEL2=1"
             elif PORT == "tales":
                 extra += "\nexport TOS_PIXEL2_LABELS=1"
+        elif args.device == "rg28xx" and PORT == "tales":
+            extra += "\nexport TOS_RG28XX_REMAP=1"
         # Tales already emits native 30 Hz scenes: the generic nonzero draw limiter
         # rejects every other frame. The tested public default uses original cadence.
         launcher = LAUNCH.replace("--draw-rate 30", "--draw-rate 0") if PORT == "tales" else LAUNCH

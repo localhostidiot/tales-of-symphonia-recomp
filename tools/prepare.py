@@ -75,13 +75,15 @@ def main():
     run('git','checkout','--detach',pins['gekko'],cwd=target)
     run('git','submodule','update','--init','--recursive',cwd=target)
     starlet=target/'third_party/starlet'
-    for directory, name in [(target,'gekko'),(starlet,'starlet')]:
+    for directory, name in [(target,'gekko'),(starlet,'starlet'),(target/'third_party/sbc-port-overlay','overlay')]:
         if name=='starlet':
             run('git','checkout','--detach',pins[name],cwd=directory)
             run('git','submodule','update','--init','--recursive',cwd=directory)
         patch=root/'patches'/f'{name}-port.patch'
         apply(directory,patch)
-        shutil.copytree(root/'patches/extra'/name,directory,dirs_exist_ok=True)
+        extra=root/'patches/extra'/name
+        if extra.is_dir():
+            shutil.copytree(extra,directory,dirs_exist_ok=True)
     stamp.write_text(json.dumps(state(),sort_keys=True,indent=2)+'\n')
     print('Source dependencies prepared and pinned inputs verified.')
 

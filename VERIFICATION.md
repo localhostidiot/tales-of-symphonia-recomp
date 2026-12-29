@@ -54,3 +54,21 @@ The generic nonzero draw limiter can halve already-native 30 FPS scenes. Two 210
 The late-game run booted Disc 1, requested Disc 2, completed the virtual cover cycle and the guest read Disc 2's ID, then loaded gameplay. This confirms that specific automatic swap path. A full playthrough, every transition, all control combinations and every save path have not been validated in this public revision. Continue testing before relying on the port for a complete campaign.
 
 The upstream projects and original authors remain credited in [CREDITS.md](CREDITS.md). This verification concerns the self-contained public source pathway, not the separate PGO/cache-based private research builds.
+
+## December 29 source-only host update
+
+The root build now applies the upstream-compatible graphics lifetime fixes from Gekko [a5e6c93](https://github.com/Producdevity/gekko-recomp/commit/a5e6c9371547cbed63be7980ea4e33d39db2feb7) and [06584e4](https://github.com/Producdevity/gekko-recomp/commit/06584e451669f02ed22f8704247ac4fb86cf6487) (v0.5.1), retaining earlier pinned dependency APIs. They defer finish interrupts while a more recent draw-done is queued, and submit a complete pending gather before deciding whether the guest's wait is finished. This corrects a display-list lifetime risk; it does not change game logic. The synthetic upstream lifetime and pending-gather checks failed on the exact prior public ARM64 baseline, then passed on the new candidate. The pending-gather test changed from early finish asserted/32 bytes pending/token 43 (overwritten) to early finish clear/0 bytes pending/token 17 (original). The lifetime test changed from four failures to pass.
+
+The runtime also backports the GameCube SI motor request sink from Gekko and the host SDL motor update from Starlet, preserving the older controller replies. Two synthetic tests verify command commit/no duplicates/independent slots/stop, and SDL virtual controller start/stop. These do not simulate or synthesize vibration for gameplay; physical Tales motor events are not independently confirmed. The included MIT controller-overlay remap/quit patch uses a dedicated RG28XX launcher flag for D-pad-as-analog synthesis and L2 alternate mode. Its eight upstream-format synthetic tests passed on ARM64 QEMU.
+
+With the cross toolchain above, after preparing, re-run the port tests without a game disc:
+
+    cmake -S . -B build-port-tests -G Ninja -DCMAKE_BUILD_TYPE=Release -DTOS_BUILD_PORT_TESTS=ON -DCMAKE_TOOLCHAIN_FILE=cmake/arm64-linux-gnu.cmake -DCMAKE_CROSSCOMPILING_EMULATOR='qemu-aarch64;-L;/usr/aarch64-linux-gnu'
+    cmake --build build-port-tests --target tales-symphonia gx_pending_finish_run gx_lifetime_run test_si_motor test_controller_motor -j4
+    SDL_VIDEODRIVER=dummy ctest --test-dir build-port-tests --output-on-failure
+
+Use a native ARM64 development system by omitting the cross-toolchain and emulator arguments. SDL2 2.24 or later is needed for the optional virtual-controller test; older SDL2 or incompatible SDL2-compat variants report that test skipped. The runtime uses the existing host SDL2 interface.
+
+A cold software-GLES ARM64 QEMU smoke with the user's own US revision 0 disc translated 3,576 original functions in a fresh local cache, booted GQSEAF, initialized the overlay, executed for 16 seconds and exited normally. No game captures, binaries, cache, saves or disc data are included. Software rendering is a startup smoke only, not a hardware FPS benchmark. Earlier actual GKD gameplay verification described above is of the prior public source version. The exact private optimized runtime and every scene in the new public integration have not been independently reproduced on handheld hardware.
+
+The earlier town-only memo and battle-transition guard remain separate research because they depend on positively identified title-specific local routing; the public build does not silently enable them. No uncertain game-derived implementation or profile is newly exported.

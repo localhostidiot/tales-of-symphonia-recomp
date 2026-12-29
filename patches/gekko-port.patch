@@ -11,7 +11,7 @@ index 3876b51..3a2cfa0 100644
  
  // Command line:
 diff --git a/frontend/src/frontend.cpp b/frontend/src/frontend.cpp
-index 1401fbe..d38b8a3 100644
+index 1401fbe..842e1a0 100644
 --- a/frontend/src/frontend.cpp
 +++ b/frontend/src/frontend.cpp
 @@ -1,3 +1,4 @@
@@ -138,7 +138,7 @@ index 1401fbe..d38b8a3 100644
 -        static const starlet::host::GameCubeMapping layout = mapping();
 -        const auto pad = starlet::host::to_gamecube(controllers->state(0), layout);
 +        auto device_layout = mapping();
-+        if (std::getenv("TOS_PIXEL2_LABELS")) {
++        if (std::getenv("TOS_PIXEL2_LABELS") || std::getenv("TOS_RG28XX_REMAP")) {
 +            device_layout.trigger_threshold = 16000;
 +            gcrt::tos_port::apply_pixel2(raw,device_layout);
 +        }
@@ -197,7 +197,17 @@ index 1401fbe..d38b8a3 100644
      limits.direct.program_cache = cache;
      limits.direct.program_lists = {cache + "/programs.list"};
      // The port's list of the game's programs, prebuilt at first launch.
-@@ -835,6 +914,15 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -823,6 +902,9 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+     options.gx_thread = gx_thread;
+     options.audio = [](const std::int16_t* s, std::size_t frames, unsigned rate) { audio.push(s, frames, rate); };
+     options.pads = [&pads](int port) { return pads.read(port); };
++    options.motor = [&pads](int port, bool on) {
++        if (pads.controllers && port >= 0) pads.controllers->motor(static_cast<unsigned>(port), on);
++    };
+ 
+     struct Stats {
+         std::uint64_t wall = now_ns(), cpu = thread_cpu_ns(), gx = 0, copies = 0, drawn = 0, fields = 0, process = process_cpu_ns();
+@@ -835,6 +917,15 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      };
      static Stats stats;
      static bool sampling = false;
@@ -213,7 +223,7 @@ index 1401fbe..d38b8a3 100644
      options.retrace = [&, seconds, capture, capture_every, profile, profile_from, profile_gx, profile_gl](std::uint32_t xfb,
                                                                                                             std::uint64_t field) {
          if (profile && !sampling && now_ns() - stats.start >= static_cast<std::uint64_t>(profile_from * 1e9)) {
-@@ -844,8 +932,19 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -844,8 +935,19 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              else sampler_start(1000);
              sampling = true;
          }
@@ -235,7 +245,7 @@ index 1401fbe..d38b8a3 100644
          if (game.retrace) game.retrace(field);
          gx_flush();
          if (!capture.empty() && field % capture_every == 0) {
-@@ -893,6 +992,32 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -893,6 +995,32 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
              const auto& s = gx_stats();
              std::uint64_t cpu = thread_cpu_ns();
              double secs = (now - stats.wall) / 1e9;
@@ -268,7 +278,7 @@ index 1401fbe..d38b8a3 100644
              double frames = static_cast<double>(s.display_copies - stats.copies);
              const std::uint64_t gx_now = gx_cpu_ns;
              double gx_ms = (gx_now - stats.gx) / 1e6;
-@@ -925,6 +1050,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -925,6 +1053,13 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
                  (r.direct.geometry_misses - stats.gles.direct.geometry_misses) / f,
                  (r.direct.geometry_validated_bytes - stats.gles.direct.geometry_validated_bytes) / 1024.0 / f,
                  (ram_tracking_faults() - stats.faults) / f);
@@ -282,7 +292,7 @@ index 1401fbe..d38b8a3 100644
              if (const auto misses = r.region_misses - stats.gles.region_misses)
                  log("snapshots: %.2f reads per frame outside the read-back region\n", misses / f);
              if (const auto unready = r.direct.unready_draws - stats.gles.direct.unready_draws)
-@@ -954,6 +1086,20 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
+@@ -954,6 +1089,20 @@ int run_frontend(const GameInfo& game, int argc, char** argv) {
      std::string error;
      // Input scripts and route plans count from the boot, after translation and shader preparation.
      pads.start = now_ns();
@@ -468,7 +478,7 @@ index b24b997..e603528 100644
  
      // Data words that point into text: jump-table and callback candidates.
 diff --git a/runtime/include/gcrt/devices.hpp b/runtime/include/gcrt/devices.hpp
-index 7b1871f..31e884c 100644
+index 7b1871f..6f8d813 100644
 --- a/runtime/include/gcrt/devices.hpp
 +++ b/runtime/include/gcrt/devices.hpp
 @@ -16,6 +16,7 @@ using RetraceHook = std::function<void(std::uint32_t framebuffer, std::uint64_t
@@ -479,6 +489,41 @@ index 7b1871f..31e884c 100644
  
  // Controller state for one port, in the bit layout the SI returns.
  struct PadState {
+@@ -25,7 +26,8 @@ struct PadState {
+     std::uint8_t trigger_l = 0, trigger_r = 0;
+ };
+ using PadSource = std::function<PadState(int port)>;
+-void si_init(PadSource);
++using PadMotor = std::function<void(int port, bool on)>; // on changes, from the guest thread
++void si_init(PadSource, PadMotor = {});
+ 
+ // Wii: one Wii Remote with no extension, as starlet::ios emulates it.
+ namespace remote = starlet::ios::remote;
+diff --git a/runtime/include/gcrt/gcrt.hpp b/runtime/include/gcrt/gcrt.hpp
+index 012a547..e3fd87a 100644
+--- a/runtime/include/gcrt/gcrt.hpp
++++ b/runtime/include/gcrt/gcrt.hpp
+@@ -21,6 +21,7 @@ struct BootOptions {
+     // caller's caller); nonzero lets the retrace slip behind a late frame (vi.cpp).
+     std::uint32_t retrace_wait = 0;
+     PadSource pads;
++    PadMotor motor; // optional host controller motor sink
+     // Wii Remotes; empty: remote 1 from pad port 1 by remote_from_pad, held as GCRT_REMOTE says
+     // (upright, or sideways).
+     RemoteSource remotes;
+diff --git a/runtime/src/boot.cpp b/runtime/src/boot.cpp
+index 0d279ea..24a5863 100644
+--- a/runtime/src/boot.cpp
++++ b/runtime/src/boot.cpp
+@@ -139,7 +139,7 @@ bool boot(const BootOptions& options, std::string& error) {
+     }
+ 
+     vi_init(options.retrace, options.retrace_wait);
+-    si_init(options.pads);
++    si_init(options.pads, options.motor);
+     exi_init(options.saves, static_cast<char>(disc[3]));
+     dsp_init(options.audio);
+     gx_init(options.gx, options.gx_thread);
 diff --git a/runtime/src/di.cpp b/runtime/src/di.cpp
 index d1eaed5..c7e5754 100644
 --- a/runtime/src/di.cpp
@@ -755,6 +800,138 @@ index 887e37d..363164f 100644
          if (target <= cycles_) return;
          if (probing_) {
              // One instruction per cycle, holding at a probe point the model has not reached.
+diff --git a/runtime/src/gx.cpp b/runtime/src/gx.cpp
+index 224968a..7234d14 100644
+--- a/runtime/src/gx.cpp
++++ b/runtime/src/gx.cpp
+@@ -21,6 +21,7 @@
+ #include <functional>
+ #include <mutex>
+ #include <thread>
++#include <utility>
+ #include <vector>
+ 
+ namespace gcrt {
+@@ -60,6 +61,26 @@ std::atomic<std::uint32_t> gp_read{0};
+ std::atomic<unsigned> gp_epoch{0};
+ std::uint32_t pending_end = 0;
+ 
++// GXDrawDone waits for the most recently submitted finish, not an earlier
++// queued draw. Backport upstream a5e6c93 + 06584e4 to this older runtime.
++std::uint64_t draw_dones = 0; // guest thread
++unsigned held_finishes = 0;   // guest thread
++unsigned finishes_read = 0;   // GX thread, in the current item
++void finish_read(unsigned count, std::uint64_t draw_done);
++void on_guest(std::function<void()> change);
++
++bool has_draw_done(const std::uint8_t* bytes, std::size_t size) {
++    constexpr std::uint8_t command[] = {0x61, 0x45, 0x00, 0x00, 0x02};
++    if (size < sizeof command) return false;
++    const std::uint8_t* const end = bytes + size;
++    for (const std::uint8_t* at = bytes + 1; end - at >= 4; ++at) {
++        at = static_cast<const std::uint8_t*>(std::memchr(at, command[1], end - at - 3));
++        if (!at) return false;
++        if (!std::memcmp(at - 1, command, sizeof command)) return true;
++    }
++    return false;
++}
++
+ // The GX thread: runs the backend on queued FIFO bytes and tasks, in order.
+ struct Worker {
+     // Bytes the guest may run ahead of the worker, about a frame of commands.
+@@ -69,6 +90,7 @@ struct Worker {
+         std::function<void()> task;
+         std::uint32_t fifo_end = 0;
+         unsigned epoch = 0;
++        std::uint64_t draw_dones = 0;
+     };
+     std::mutex mutex;
+     std::condition_variable work, progress;
+@@ -82,6 +104,7 @@ struct Worker {
+         thread = std::thread([this] {
+             id = std::this_thread::get_id();
+             backend->attach();
++            std::uint64_t draw_dones_read = 0;
+             for (;;) {
+                 Item item;
+                 {
+@@ -95,6 +118,10 @@ struct Worker {
+                 else backend->feed(item.bytes.data(), item.bytes.size());
+                 if (item.fifo_end && item.epoch == gp_epoch.load(std::memory_order_relaxed))
+                     gp_read.store(item.fifo_end, std::memory_order_release);
++                if (finishes_read || item.draw_dones != draw_dones_read) {
++                    draw_dones_read = item.draw_dones;
++                    on_guest([count = std::exchange(finishes_read, 0), draw_dones_read] { finish_read(count, draw_dones_read); });
++                }
+                 {
+                     std::lock_guard<std::mutex> lock(mutex);
+                     queued -= item.bytes.size();
+@@ -249,6 +276,8 @@ void trace(char kind, std::uint32_t a, std::uint32_t b, std::uint32_t c, const s
+ 
+ struct Pipe final : GatherPipe {
+     std::uint32_t base = 0, end = 0, wptr = 0, wrap = 0;
++    // Last four bytes and next four bytes; draw-done may cross a burst seam.
++    std::uint8_t seam[8] = {};
+ 
+     void set_cpu_fifo(std::uint32_t b, std::uint32_t e, std::uint32_t w) override {
+         if (verbosity > 3 && b != base) log("gx: CPU FIFO base %08x end %08x write %08x (gather %zu)\n", b, e, w, gathered());
+@@ -287,7 +316,11 @@ struct Pipe final : GatherPipe {
+             std::memcpy(pending.data() + n, bytes, 32 * count);
+             pending_end = wptr;
+             static const std::size_t threshold = std::getenv("GCRT_GX_EAGER") ? 32 : kFeedThreshold;
+-            if (pending.size() >= threshold) gx_flush();
++            std::memcpy(seam + 4, bytes, 4);
++            const bool draw_done = has_draw_done(seam, sizeof seam) || has_draw_done(bytes, 32 * count);
++            std::memcpy(seam, bytes + 32 * count - 4, 4);
++            if (draw_done) ++draw_dones;
++            if (draw_done || pending.size() >= threshold) gx_flush();
+         }
+     }
+ };
+@@ -368,6 +401,7 @@ void gx_flush() {
+         item.bytes.swap(pending);
+         item.fifo_end = pending_end;
+         item.epoch = gp_epoch.load(std::memory_order_relaxed);
++        item.draw_dones = draw_dones;
+         pending.reserve(kFeedThreshold + GC_GATHER_BATCH);
+         worker->post(std::move(item));
+     } else if (backend) {
+@@ -402,6 +436,7 @@ void gx_post(std::function<void()> task) {
+     gx_flush();
+     Worker::Item item;
+     item.task = std::move(task);
++    item.draw_dones = draw_dones;
+     worker->post(std::move(item));
+ }
+ 
+@@ -482,15 +517,22 @@ void deliver(int snapshot, std::function<void()> event) {
+     ordered.push_back({snapshot, now_ns() + kSnapshotWait, std::move(event)});
+     pump();
+ }
+-} // namespace
+-
+-void gx_draw_done() {
+-    on_guest([] {
++void finish_read(unsigned count, std::uint64_t draw_done) {
++    // A later complete gather may still be unsubmitted (upstream 06584e4).
++    if (worker && gc_gp.fill >= 32) gc_gather_burst();
++    held_finishes += count;
++    if (draw_done != draw_dones) return;
++    for (; held_finishes; --held_finishes)
+         deliver(-1, [] {
+             pe.regs[5] |= 0x8;
+             interrupts_changed();
+         });
+-    });
++}
++} // namespace
++
++void gx_draw_done() {
++    if (worker && worker->on_worker()) ++finishes_read;
++    else finish_read(1, draw_dones);
+ }
+ 
+ // Once a token's interrupt handler has read the EFB, interrupts with that token snapshot
 diff --git a/runtime/src/io.cpp b/runtime/src/io.cpp
 index 53a70e0..9745428 100644
 --- a/runtime/src/io.cpp
@@ -853,6 +1030,56 @@ index 53a70e0..9745428 100644
  }
  
  void gc_io_write64(uint32_t ea, uint64_t v) {
+diff --git a/runtime/src/si.cpp b/runtime/src/si.cpp
+index 6ac9fc0..0d4653f 100644
+--- a/runtime/src/si.cpp
++++ b/runtime/src/si.cpp
+@@ -16,6 +16,8 @@ struct SerialInterface final : Device {
+     std::uint32_t poll = 0, comcsr = 0, status = 0, exilk = 0;
+     std::uint8_t buffer[128] = {};
+     PadSource source;
++    PadMotor motor;
++    bool motor_on[4] = {};
+     EventId poller = 0;
+ 
+     const char* name() const override { return "SI"; }
+@@ -68,6 +70,7 @@ struct SerialInterface final : Device {
+         case 0x38:
+             // Error bits are cleared by writing ones; WR copies the output buffers out.
+             status &= ~(v & 0x0F0F0F0Fu);
++            if (v & 0x80000000u) send_commands();
+             break;
+         case 0x3C: exilk = v; break;
+         default: break;
+@@ -82,6 +85,17 @@ struct SerialInterface final : Device {
+ 
+     PadState pad(unsigned chan) { return source ? source(static_cast<int>(chan)) : PadState{}; }
+ 
++    // Direct GameCube command 0x40: 0 stop, 1 start, 2 brake; 3 reserved.
++    void send_commands() {
++        for (unsigned chan = 0; chan < 4; ++chan) {
++            const std::uint32_t mode = outbuf[chan] & 3;
++            if ((outbuf[chan] >> 16 & 0xFF) != 0x40 || mode == 3) continue;
++            const bool on = mode == 1;
++            if (motor && on != motor_on[chan]) motor(static_cast<int>(chan), on);
++            motor_on[chan] = on;
++        }
++    }
++
+     void transfer() {
+         unsigned chan = (comcsr >> 1) & 3;
+         unsigned out = (comcsr >> 16) & 0x7F, in = (comcsr >> 8) & 0x7F;
+@@ -148,8 +162,9 @@ SerialInterface si;
+ 
+ } // namespace
+ 
+-void si_init(PadSource source) {
++void si_init(PadSource source, PadMotor motor) {
+     si.source = std::move(source);
++    si.motor = std::move(motor);
+     register_device(0x6400, 0x100, &si);
+     si.poll_pads();
+ }
 diff --git a/runtime/src/vi.cpp b/runtime/src/vi.cpp
 index 5b5742d..2321690 100644
 --- a/runtime/src/vi.cpp

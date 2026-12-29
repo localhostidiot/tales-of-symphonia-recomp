@@ -15,4 +15,4 @@ else
     unset GCRT_TOS_NEXT_DISC
 fi
 export GCRT_VI=lock SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-alsa}"
-exec "$bin" "$disc1" "$root/saves" "$root/cache" --draw-rate 30
+exec "$bin" "$disc1" "$root/saves" "$root/cache" --draw-rate 0

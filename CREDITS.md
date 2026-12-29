@@ -39,6 +39,8 @@ The following resources helped inspect formats, runtime behavior or alternative 
 - [Starlet commit `3bf51cb`: shader-program sharing](https://github.com/Producdevity/starlet/commit/3bf51cb1776020136d50014ae1d70c6042f28f22) (evaluated December 25; not promoted in this private Tales build).
 - [Starlet commit `e88b8a2`: Mali render-pass lifetime and snapshot optimization](https://github.com/Producdevity/starlet/commit/e88b8a2572605581f276832807271dae6f62f925) (adapted, validated and installed December 25).
 - [Gekko FIFO and draw-done update](https://github.com/Producdevity/gekko-recomp/commit/6e81142569a530707de38079bfac38932438d4fc) (earlier December 25 hardware comparison; no reliable increase).
+- [Gekko Recomp draw-done lifetime fix a5e6c93](https://github.com/Producdevity/gekko-recomp/commit/a5e6c9371547cbed63be7980ea4e33d39db2feb7) and [PR #4 / v0.5.1 pending-gather fix 06584e4](https://github.com/Producdevity/gekko-recomp/commit/06584e451669f02ed22f8704247ac4fb86cf6487), adapted to the older pinned public runtime. Synthetic regression sources retain Gekko GPL-3.0 terms.
+- [Gekko Recomp SI motor sink](https://github.com/Producdevity/gekko-recomp/commit/050000e95014675518f5570b20113e6e711726bb), [Gekko frontend wiring](https://github.com/Producdevity/gekko-recomp/commit/da03e3e7236e73fb755955342324fd7c356c8a59) and [Starlet SDL motor update](https://github.com/Producdevity/starlet/commit/857ffd7bcdecd2a16b20510c26517d2cca9243db), with source code under GPL-3.0.
 - [Gekko Recomp issue #1: graphics-memory lifetime reproducer](https://github.com/Producdevity/gekko-recomp/issues/1)
 
 Port integration and testing: localhostidiot, with OpenAI Codex assistance. No endorsement or affiliation is implied.
