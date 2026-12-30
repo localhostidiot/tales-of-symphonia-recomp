@@ -31,6 +31,10 @@ The following resources helped inspect formats, runtime behavior or alternative 
 - [Custom Robo port work](https://github.com/localhostidiot/custo-robot): earlier related handheld controller/packaging and optimization experiments.
 - Original GameCube game: developed by Namco Tales Studio and published by Namco; associated rights and trademarks belong to their respective holders (including Bandai Namco Entertainment and Nintendo). No game content is distributed.
 
+## Optional firmware checkpoint integration
+
+The optional port-side state hook follows the ZyperOS state-participant and SDL2 integration by [TarikBC / ZyperOS](https://github.com/tarikbc/ZyperOS). Its original firmware and SDL source/license remain upstream; no firmware code or proprietary asset is bundled. The optional port-side Gekko/Starlet changes and collision-safe geometry table are GPL-3.0, like their parent runtime.
+
 ## Shared upstream work
 
 - [Gekko Recomp PR #2: GCC portability](https://github.com/Producdevity/gekko-recomp/pull/2)

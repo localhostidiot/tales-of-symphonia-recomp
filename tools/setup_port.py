@@ -70,12 +70,13 @@ def build(args):
         run(sys.executable, ROOT / "tools/prepare.py")
     from hashlib import sha256
     toolchain = args.toolchain or (None if native else ROOT / 'cmake/arm64-linux-gnu.cmake')
-    signature = (str(toolchain), str(args.arm64_prefix), platform.machine(), os.environ.get("CC", ""),
+    signature = (str(toolchain), str(args.arm64_prefix), args.zyperos_save_states, platform.machine(), os.environ.get("CC", ""),
                  os.environ.get("CXX", ""), os.environ.get("CFLAGS", ""), os.environ.get("CXXFLAGS", ""))
     key = sha256(repr(signature).encode() + (toolchain.read_bytes() if toolchain else b"")).hexdigest()[:12]
     build_dir = ROOT / ("build-easy-arm64-" + key)
     config = ["cmake", "-S", ROOT, "-B", build_dir, "-G", "Ninja",
-              "-DCMAKE_BUILD_TYPE=Release"]
+              "-DCMAKE_BUILD_TYPE=Release",
+              "-DTOS_ZYPEROS_STATE=" + ("ON" if args.zyperos_save_states else "OFF")]
     if toolchain:
         config.append(f"-DCMAKE_TOOLCHAIN_FILE={toolchain}")
     if args.arm64_prefix:
@@ -131,6 +132,7 @@ def main():
                    help="select the controller defaults for your handheld")
     p.add_argument("--layout", choices=["muos", "zyperos", "paperplane", "portable"],
                    help="SD layout; defaults to muOS for RG28XX, ZyperOS for GKD and portable otherwise")
+    p.add_argument("--zyperos-save-states", action="store_true", help="experimental ZyperOS checkpoint build; opt-in only")
     p.add_argument("--check", action="store_true", help="validate inputs; no build, copy or download")
     args = p.parse_args()
     for name, value in vars(args).items():
@@ -138,6 +140,10 @@ def main():
             setattr(args, name, value.expanduser().resolve())
     output = args.output
     layout = args.layout or {"rg28xx": "muos", "gkd-pixel2": "zyperos", "generic": "portable"}[args.device]
+    if args.zyperos_save_states and (args.device != "gkd-pixel2" or layout != "zyperos"):
+        fail("--zyperos-save-states currently requires the GKD Pixel 2 and ZyperOS layout.")
+    if args.zyperos_save_states and args.runtime:
+        fail("Build the opt-in checkpoint variant locally; --runtime cannot verify its compile mode.")
     if output == ROOT or ROOT in output.parents or output.exists():
         fail("Choose a new staging directory outside the source repository.")
     if not output.parent.is_dir():
@@ -254,6 +260,8 @@ def main():
         print("Copy the CONTENTS of this staging directory to the SD card's games partition root; preserve both directory paths.")
     print("Never overwrite an existing port or saves without backing up.")
     print("First launch translates your own game locally; allow space for caches and saves.")
+    if args.zyperos_save_states:
+        print("Experimental ZyperOS checkpoint build selected. Manually add Tales of Symphonia.sh to ZyperOS/portstates.txt only on compatible firmware. Start a fresh game, not an old process checkpoint.")
     print("Keep this staged folder, discs, executable and saves private. Do not publish them.")
 
 if __name__ == "__main__":
