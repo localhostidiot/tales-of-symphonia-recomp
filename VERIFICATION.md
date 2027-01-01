@@ -107,3 +107,20 @@ The staged files are private local outputs (the user's own Disc 1 ISO, text conf
 Each mode passed all 5 ARM64 QEMU game-free test targets: `test_geometry_table` (2,688 exact vertex-byte/index comparisons, including deliberately complete hash collisions), pending gather, graphics lifetime, SI motor commands, and SDL virtual-controller handling. Re-run using the previous test commands, adding `test_geometry_table` to the build list. For the optional variant select a separate CMake build directory and set `-DTOS_ZYPEROS_STATE=ON`. The compiler may produce different binaries with a different SDK.
 
 Both modes cold-translated 3,576 functions from the local owned USA Disc 1 in isolated private caches in ARM64 QEMU with software GLES. Both ran 25 seconds and exited normally, retaining the scratch ordinary memory-card save path. For the optional mode, a synthetic SDL checkpoint ABI shim sent separated pipe requests and verified participant registration, accepted `can`, `letgo` then reverse-order `goon`, and the guest clock rebase. Source for the synthetic shim is in `tools/test_checkpoint_mock.c` (compile with the matching ARM64 C compiler as a local shared library; use only for development tests, never on a regular handheld launch). This checks the public runtime's callback entry point and resource-boundary behavior; it doesn't perform real CRIU serialization, physical sound/input/rumble, power-off, or native FPS testing. The tested private GKD variant is a distinct runtime, and the public optional variant needs a physical checkpoint/power cycle before it can be considered production-ready. See the README's manual firmware allow-list and rollback instructions. Ordinary memory-card saves remain the fallback and must be preserved.
+
+
+### GX unsigned normal decoding
+
+Accept the unsigned 8- and 16-bit normal component formats and apply the hardware's 7- and 15-bit fraction scales. The regression covers U8, S8, U16, S16 and F32 normals, normal/NBT/NBT3, direct and 8-/16-bit indexed inputs, with reserved formats still rejected. The exact failing ferry transition was replayed on an RG28XX using the equivalent decoder change and reached the next area without a GX failure. No game data, save files or executable is included.
+
+Verified from a fresh source checkout: the pinned `prepare.py` finished and `prepare.py --verify` passed; both normal and `TOS_ZYPEROS_STATE=ON` ARM64 builds succeeded, all five existing ARM64 port tests passed in each variant, and the standalone Starlet GX vertex suite passed on x86-64 and ARM64/QEMU. To rerun the focused suite after preparing the source on your development machine:
+
+```sh
+cmake -S gekko/third_party/starlet -B build-vertex -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DSTARLET_TESTS=ON \
+  -DSTARLET_GLES=OFF -DSTARLET_HOST=OFF
+cmake --build build-vertex --target starlet_gx_vertex_tests -j4
+ctest --test-dir build-vertex -R "^starlet_gx_vertex$" --output-on-failure
+```
+
+The unsigned normal scale was cross-checked against the [Dolphin Emulator](https://github.com/dolphin-emu/dolphin) vertex-loader reference; this is the small Starlet-specific decoder change, not imported game code.
