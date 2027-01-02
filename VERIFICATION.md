@@ -140,3 +140,29 @@ A game-free OpenGL ES 3.1 test compares the original synthetic RGBA8 texture byt
 Both normal and opt-in ARM64 source builds linked 136 targets, including the five existing game-free port tests; all five passed in each mode under ARM64 QEMU. The normal ELF does not contain the checkpoint takeback callback; the optional ELF does. Both modes cold-translated 3,576 functions from the locally supplied own-disc image and exited normally after 25 seconds of software-GLES startup. The existing game-free firmware ABI mock accepted separate `can` and `letgo`, then reverse-order takeback and guest clock rebase on the optional build. This is not physical CRIU serialization or a device performance claim.
 
 This is an exact synthetic byte check, not a hardware performance or checkpoint serialization benchmark. No private disc data, source derived from guest game code, saves, screenshots, logs, generated executables or cache are distributed.
+
+
+### January 2 official Starlet texture and name-pool backports
+
+This source-only update adapts [Starlet PR #11 (`d27b43e082a1981829b5c10e4d527e4cac22cd76`)](https://github.com/Producdevity/starlet/pull/11) and [PR #15 (`8c6fc34bfe7b5ecc1c978d7f6055a4b8df7b35f8`)](https://github.com/Producdevity/starlet/pull/15) to the existing pinned public Starlet. It computes each CMPR block palette once and decodes full or partial rows with the same model-specific interpolation, alpha and texel layout. The existing GLES name pool is resized from 64 to 1,024 names per kind, with asynchronous refill below half capacity rather than 16. This reduces avoidable synchronous name requests during scene transitions without reducing graphics quality. The existing geometry-table logic and checkpoint texture-readback safeguard remain intact; this is not a wholesale Starlet upgrade and does not separately import PR #12 or #14. The official PR #11 synthetic partial-block test is included (both color models, all widths and heights from 1 to 33), and the existing fake-GLES renderer suite tests the dispatch boundary rather than GPU pixels.
+
+Equivalent targeted changes were deployed on a separate private RG28XX runtime, not this portable source build. With the same ordinary practice fixture, encounter formation, and 30 FPS cap, the first 24 active three-second combat windows gave:
+
+| Scene | Baseline | Candidate |
+| --- | --- | --- |
+| Toize heavy battle | 94.977% game speed / 28.460 fresh FPS (three runs) | 96.748% / 28.996 FPS (two runs) |
+| Mithos battle | 92.292% / 27.622 FPS (13 matched windows) | 92.560% / 27.753 FPS (13 matched windows) |
+
+Toize improved 1.771 percentage points and 0.536 FPS; Mithos was effectively neutral. The combat runs are matched gameplay routes, not deterministically identical actor inputs or pixel comparisons. Cached-shader startup prelink increased from about 0.56–0.66 s to 1.67–1.68 s (approximately +1.05 s). This startup cost is separate from gameplay. The private RG build also passed actual firmware checkpoint save, load, complete save-and-quit, cold resume and normal shelf quit, preserving the ordinary memory-card hashes. The test device used a private experimental ZyperOS configuration; no public RG28XX ZyperOS release or universal checkpoint compatibility is implied. An independent GKD Cortex-A35 candidate booted the local owned disc under QEMU, performed a clean bounded exit, and passed the existing synthetic checkpoint handshake; no GKD hardware benchmark or deployment was performed. These measurements are of the separate optimized runtime, not a promise of FPS or checkpoint compatibility for a separately compiled portable source release.
+
+
+The exact public source patch was applied from a fresh pinned dependency checkout and `tools/prepare.py --verify` passed. Both normal and `TOS_ZYPEROS_STATE=ON` ARM64 variants linked 136 targets, and all five existing game-free port CTests passed in each. The independent ARM64/QEMU Starlet texture suite (including the official partial-block regression) and fake-GLES renderer boundary suite both passed. To reproduce the focused tests:
+
+    cmake -S gekko/third_party/starlet -B build-starlet-tests-arm -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTARLET_TESTS=ON -DSTARLET_GLES=ON -DSTARLET_HOST=OFF -DCMAKE_TOOLCHAIN_FILE="$PWD/cmake/arm64-linux-gnu.cmake" -DCMAKE_CROSSCOMPILING_EMULATOR='qemu-aarch64;-L;/usr/aarch64-linux-gnu'
+    cmake --build build-starlet-tests-arm --target starlet_gx_texture_tests starlet_gx_gles_renderer_tests -j4
+    ctest --test-dir build-starlet-tests-arm -R '^(starlet_gx_texture|starlet_gx_gles_renderer)$' --output-on-failure
+
+Exact private local ARM64 build SHA-256 values under the documented SDK (the ELF outputs are not published): normal `f7fa8614f91756049f334bc1c0a87ec5601f839081dbc85a59d67d5d7c22063d`; optional checkpoint `2ced12eaf354da83a2bbfc06bf4641715c3ea830881afc51c34aee78efe87bbf`.
+
+
+Each exact rebuilt public mode also cold-translated 3,576 functions from the user's private, locally supplied USA Disc 1 image, booted GQSEAF under ARM64/QEMU with software GLES, ran for a bounded 25 seconds, and exited normally with scratch ordinary saves. The optional mode passed the existing independent `can` / `letgo` / reverse `goon` synthetic ABI handshake and guest-clock rebase. This is a local smoke test, not physical GPU performance, actual CRIU serialization, or full campaign validation. No game content or private diagnostic output is included.

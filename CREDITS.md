@@ -37,6 +37,8 @@ The optional port-side state hook follows the ZyperOS state-participant and SDL2
 
 ## Shared upstream work
 
+- [Starlet PR #11 / d27b43e: block-wise CMPR texture decoding](https://github.com/Producdevity/starlet/pull/11) and [PR #15 / 8c6fc34: scene-change GL name pool](https://github.com/Producdevity/starlet/pull/15), adapted to this pinned renderer. PR #11's synthetic partial-block regression is included. Runtime and regression source retain upstream GPL-3.0 terms.
+
 - [Gekko Recomp PR #2: GCC portability](https://github.com/Producdevity/gekko-recomp/pull/2)
 - [Starlet PR #3: GLES vertex-material handling](https://github.com/Producdevity/starlet/pull/3)
 - [Starlet PR #4: ARM64 AX audio mixing](https://github.com/Producdevity/starlet/pull/4)

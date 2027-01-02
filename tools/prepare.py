@@ -81,6 +81,8 @@ def main():
             run('git','submodule','update','--init','--recursive',cwd=directory)
         patch=root/'patches'/f'{name}-port.patch'
         apply(directory,patch)
+        if name=='starlet':
+            apply(directory,root/'patches/starlet-official-11-15.patch')
         extra=root/'patches/extra'/name
         if extra.is_dir():
             shutil.copytree(extra,directory,dirs_exist_ok=True)

@@ -1,0 +1,198 @@
+--- a/src/gx/gles/direct.cpp
++++ b/src/gx/gles/direct.cpp
+@@ -638,6 +638,8 @@
+     std::vector<std::shared_ptr<Segment>> spare_segments;
+     // GL names generated on the GL thread ahead of use; recording takes them so
+     // records can name objects whose creation is still queued.
++    // Official Starlet PR15: a scene change may consume over 200 names before refill.
++    static constexpr std::size_t name_pool_full=1024;
+     struct NamePool {
+         std::mutex mutex;
+         std::vector<GLuint> textures, buffers, samplers, framebuffers;
+@@ -1199,22 +1201,22 @@
+         }
+         const auto name = pool().back();
+         pool().pop_back();
+-        if (pool().size() < 16 && !names.refilling) {
++        if (pool().size() < name_pool_full / 2 && !names.refilling) {
+             names.refilling = true;
+             lock.unlock();
+             run_gl([this] { refill(); }, false);
+         }
+         return name;
+     }
+-    // GL thread: tops every pool up to 64 names.
++    // GL thread: tops every pool up to name_pool_full names.
+     void refill() {
+         std::vector<GLuint>* pools[] = {&names.textures, &names.buffers, &names.samplers, &names.framebuffers};
+         std::size_t need[4];
+         {
+             std::lock_guard<std::mutex> lock(names.mutex);
+-            for (unsigned i = 0; i < 4; ++i) need[i] = 64 - std::min<std::size_t>(pools[i]->size(), 64);
+-        }
+-        GLuint fresh[4][64];
++            for (unsigned i = 0; i < 4; ++i) need[i] = name_pool_full - std::min<std::size_t>(pools[i]->size(), name_pool_full);
++        }
++        GLuint fresh[4][name_pool_full];
+         if (need[0]) glGenTextures(GLsizei(need[0]), fresh[0]);
+         if (need[1]) glGenBuffers(GLsizei(need[1]), fresh[1]);
+         if (need[2]) glGenSamplers(GLsizei(need[2]), fresh[2]);
+--- a/src/gx/texture.cpp
++++ b/src/gx/texture.cpp
+@@ -46,23 +46,28 @@
+     if (format == TexturePaletteFormat::rgb565) return rgb565(be16(p));
+     return rgb5a3(be16(p));
+ }
+-Color cmpr_color(const std::uint8_t* block, unsigned selector, TextureCmprModel model) {
++using CmprPalette = std::array<Color, 4>;
++CmprPalette cmpr_palette(const std::uint8_t* block, TextureCmprModel model) {
+     const auto a = be16(block), b = be16(block + 2);
+-    const Color c0 = rgb565(a), c1 = rgb565(b);
+-    if (selector == 0) return c0;
+-    if (selector == 1) return c1;
+-    if (a <= b && selector == 3 && model == TextureCmprModel::s3tc_candidate_v1) return {0,0,0,0};
+-    Color out{0,0,0,std::uint8_t(a <= b && selector == 3 ? 0 : 255)};
+-    for (unsigned c = 0; c < 3; ++c) {
+-        if (a <= b) out[c] = static_cast<std::uint8_t>((unsigned{c0[c]} + c1[c]) / 2);
+-        else if (model == TextureCmprModel::gx_candidate_v1) {
+-            const unsigned weight = selector == 2 ? 5 : 3;
+-            out[c] = static_cast<std::uint8_t>((unsigned{c0[c]}*weight + unsigned{c1[c]}*(8-weight))/8);
+-        }
+-        else if (selector == 2) out[c] = static_cast<std::uint8_t>((2u * c0[c] + c1[c]) / 3);
+-        else out[c] = static_cast<std::uint8_t>((c0[c] + 2u * c1[c]) / 3);
+-    }
+-    return out;
++    CmprPalette p{};
++    p[0] = rgb565(a);
++    p[1] = rgb565(b);
++    p[2][3] = 255;
++    p[3][3] = a <= b ? 0 : 255;
++    for (unsigned k = 0; k < 3; ++k) {
++        const unsigned x = p[0][k], y = p[1][k];
++        if (a <= b) {
++            p[2][k] = static_cast<std::uint8_t>((x + y) / 2);
++            p[3][k] = model == TextureCmprModel::s3tc_candidate_v1 ? 0 : p[2][k];
++        } else if (model == TextureCmprModel::gx_candidate_v1) {
++            p[2][k] = static_cast<std::uint8_t>((5 * x + 3 * y) / 8);
++            p[3][k] = static_cast<std::uint8_t>((3 * x + 5 * y) / 8);
++        } else {
++            p[2][k] = static_cast<std::uint8_t>((2 * x + y) / 3);
++            p[3][k] = static_cast<std::uint8_t>((x + 2 * y) / 3);
++        }
++    }
++    return p;
+ }
+ Color direct_color(TextureFormat format, const std::uint8_t* tile, unsigned n) {
+     switch (format) {
+@@ -126,17 +131,30 @@
+     });
+ }
+ void decode_cmpr(TextureLevel& level, const std::uint8_t* source, TextureCmprModel model) {
+-    const std::uint8_t* cached = nullptr;
+-    std::array<std::array<Color, 4>, 4> colors{};
+-    decode_level<8, 8, 32>(level, source, [&](const std::uint8_t* tile, unsigned, unsigned x, unsigned y) {
+-        if (tile != cached) {
+-            cached = tile;
+-            for (unsigned b = 0; b < 4; ++b)
+-                for (unsigned s = 0; s < 4; ++s) colors[b][s] = cmpr_color(tile + b * 8, s, model);
+-        }
+-        const auto* block = tile + ((y / 4) * 2 + x / 4) * 8;
+-        return colors[(y / 4) * 2 + x / 4][(block[4 + y % 4] >> (6 - 2 * (x % 4))) & 3];
+-    });
++    const unsigned width = level.width, height = level.height;
++    const auto stride = std::size_t{width} * 4;
++    const auto* tile = source + level.source_offset;
++    auto* rgba = level.rgba.data();
++    for (unsigned by = 0; by < height; by += 8)
++        for (unsigned bx = 0; bx < width; bx += 8, tile += 32)
++            for (unsigned dy = 0; dy < 8 && by + dy < height; dy += 4)
++                for (unsigned dx = 0; dx < 8 && bx + dx < width; dx += 4) {
++                    const unsigned rows = std::min(4u, height - by - dy), cols = std::min(4u, width - bx - dx);
++                    const auto* block = tile + ((dy / 4) * 2 + dx / 4) * 8;
++                    const auto colors = cmpr_palette(block, model);
++                    for (unsigned row = 0; row < rows; ++row) {
++                        auto* out = rgba + std::size_t{by + dy + row} * stride + std::size_t{bx + dx} * 4;
++                        const auto bits = block[4 + row];
++                        if (cols == 4) {
++                            std::memcpy(out, colors[bits >> 6].data(), 4);
++                            std::memcpy(out + 4, colors[(bits >> 4) & 3].data(), 4);
++                            std::memcpy(out + 8, colors[(bits >> 2) & 3].data(), 4);
++                            std::memcpy(out + 12, colors[bits & 3].data(), 4);
++                        } else
++                            for (unsigned x = 0; x < cols; ++x)
++                                std::memcpy(out + x * 4, colors[(bits >> (6 - 2 * x)) & 3].data(), 4);
++                    }
++                }
+ }
+ template<TextureFormat Format, unsigned TW, unsigned TH> void decode_indexed(TextureLevel& level, const std::uint8_t* source,
+                                                                              const std::vector<Color>& colors) {
+--- a/tests/gx/texture_tests.cpp
++++ b/tests/gx/texture_tests.cpp
+@@ -255,6 +255,58 @@
+         check(s.min_lod_sixteenths==160&&s.max_lod_sixteenths==160,"maximum LOD fields preserved without mip reads");
+         check(r.snapshot->levels().size()==1,"non-mip filter ignores mip range for storage");
+     }
++}
++void cmpr_partial_blocks() {
++    std::uint32_t seed = 0x51fcd129;
++    const auto next = [&] {
++        seed ^= seed << 13;
++        seed ^= seed >> 17;
++        seed ^= seed << 5;
++        return seed;
++    };
++    using Rgba = std::array<std::uint8_t, 4>;
++    const auto endpoint = [](unsigned n) -> Rgba {
++        const auto r = n >> 11, g = (n >> 5) & 63, b = n & 31;
++        return {std::uint8_t((r << 3) | (r >> 2)), std::uint8_t((g << 2) | (g >> 4)), std::uint8_t((b << 3) | (b >> 2)),
++                255};
++    };
++    for (auto model : {TextureCmprModel::gx_candidate_v1, TextureCmprModel::s3tc_candidate_v1})
++        for (unsigned h = 1; h <= 33; ++h)
++            for (unsigned w = 1; w <= 33; ++w) {
++                Test t;
++                t.setup(14, w, h);
++                t.memory.image.resize(std::size_t{(w + 7) / 8} * ((h + 7) / 8) * 32);
++                for (auto& b : t.memory.image) b = static_cast<std::uint8_t>(next());
++                const auto result = t.capture(0, {}, model);
++                ok(result);
++                for (unsigned y = 0; y < h; ++y)
++                    for (unsigned x = 0; x < w; ++x) {
++                        const auto* block = t.memory.image.data() + ((y / 8) * ((w + 7) / 8) + x / 8) * 32 +
++                                            ((y % 8) / 4 * 2 + (x % 8) / 4) * 8;
++                        const unsigned a = unsigned(block[0]) * 256 + block[1], b = unsigned(block[2]) * 256 + block[3];
++                        const unsigned selector = (block[4 + y % 4] >> (6 - 2 * (x % 4))) & 3;
++                        const auto ca = endpoint(a), cb = endpoint(b);
++                        Rgba expected = selector == 0 ? ca : cb;
++                        if (selector >= 2) {
++                            expected[3] = a <= b && selector == 3 ? 0 : 255;
++                            for (unsigned k = 0; k < 3; ++k) {
++                                if (a <= b)
++                                    expected[k] = selector == 3 && model == TextureCmprModel::s3tc_candidate_v1
++                                                      ? 0
++                                                      : std::uint8_t((unsigned(ca[k]) + cb[k]) / 2);
++                                else if (model == TextureCmprModel::gx_candidate_v1) {
++                                    const unsigned weight = selector == 2 ? 5 : 3;
++                                    expected[k] =
++                                        std::uint8_t((unsigned(ca[k]) * weight + unsigned(cb[k]) * (8 - weight)) / 8);
++                                } else
++                                    expected[k] = std::uint8_t((unsigned(ca[k]) * (selector == 2 ? 2 : 1) +
++                                                                unsigned(cb[k]) * (selector == 2 ? 1 : 2)) /
++                                                               3);
++                            }
++                        }
++                        pixel(*result.snapshot, x, y, expected);
++                    }
++            }
+ }
+ void compression() {
+     Test t;t.setup(14,8,8);t.memory.image.assign(32,0);
+@@ -359,7 +411,7 @@
+ }
+ int main() {
+     static_assert(std::is_same_v<decltype(TextureResult{}.snapshot),std::shared_ptr<const TextureSnapshot>>);
+-    try { content_cache(false);content_cache(true);cache_across_maps_and_eviction();direct_formats();tiling_and_padding();palettes();wii_palettes();mipmaps_and_samplers();sampler_boundaries();compression();failures_and_ownership();host_extents();row_decode(); }
++    try { content_cache(false);content_cache(true);cache_across_maps_and_eviction();direct_formats();tiling_and_padding();palettes();wii_palettes();mipmaps_and_samplers();sampler_boundaries();cmpr_partial_blocks();compression();failures_and_ownership();host_extents();row_decode(); }
+     catch(const std::exception& e){std::cerr<<"GX texture test failed: "<<e.what()<<'\n';return 1;}
+     std::cout<<"GX texture formats, tiling, mipmaps, palettes, sampler, ownership and limits passed\n";
+     return 0;

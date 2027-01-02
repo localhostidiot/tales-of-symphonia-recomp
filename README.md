@@ -74,6 +74,8 @@ Targets **30 FPS** using the game's native drawing cadence rather than an extra 
 
 The port has also been playtested on an **Anbernic RG28XX running muOS**. A device-specific controller overlay adds individual A/B/X/Y/L/R/Z remapping, persistent D-pad/analog selection with L2 as the alternate mode, and a clean Quit Game action. Earlier private port builds were tested on the RG28XX and updated on its SD card. This public integration passes synthetic ARM64 overlay tests; exact public build physical control behavior has not yet been tested on RG28XX. No RG28XX performance numbers are claimed. See [RG28XX controller overlay source and validation](research/updates/20261225-rg28xx-controller-overlay/README.md). The established GKD configuration is unchanged.
 
+The January 2 source update backports Starlet's official block-wise CMPR decoder and larger GL name pool, retaining the existing geometry table and checkpoint readback guard. See [verification](VERIFICATION.md#january-2-official-starlet-texture-and-name-pool-backports) for the separately measured private RG28XX results, startup tradeoff, and limits of this portable source build.
+
 ## Credits and licenses
 
 The core technology is the work of Producdevity and the upstream Gekko Recomp/Starlet contributors. See [CREDITS.md](CREDITS.md) for the dependency and research attribution, including the upstream pull requests and issue. Port code and modifications are GPL-3.0, except separately marked components whose original terms are retained. The original game and assets are owned by their respective rights holders; this independent project is not affiliated with Namco, Bandai Namco or Nintendo.
