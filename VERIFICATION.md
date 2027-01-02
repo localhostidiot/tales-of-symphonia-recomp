@@ -124,3 +124,19 @@ ctest --test-dir build-vertex -R "^starlet_gx_vertex$" --output-on-failure
 ```
 
 The unsigned normal scale was cross-checked against the [Dolphin Emulator](https://github.com/dolphin-emu/dolphin) vertex-loader reference; this is the small Starlet-specific decoder change, not imported game code.
+
+
+### Checkpoint resident texture readback
+
+After a genuine ZyperOS process-checkpoint takeback, a new Panfrost compute fence could fail immediately when a resident texture copy had to be written to guest RAM. The existing noncompute framebuffer path reads the same RGBA8 bytes; the correction selects that path only for resident materialization after successful state takeback, and preserves the original destination encoding, covered ranges and other render/readback paths. It is compiled out of the default ordinary build. No GPU clocks, resolution, guest timing, effects, audio or assets are altered.
+
+A separate private GKD Pixel 2 build reproduced the failure twice from the same verified private checkpoint. Both matching framebuffer-readback trials passed the original boundary and real battle entry. The clean equivalent then passed actual checkpoint save, in-place takeback, load, cold title resume and cold combat resume. The original memory-card save files were preserved. The equivalent change in a separate private RG28XX build also loaded an ordinary save, created a firmware checkpoint, moved to the next scene, and loaded the checkpoint back to its original room with normal game timing and no GL failure. A subsequent complete save-and-quit and genuine cold resume reached an actual four-party Botta boss battle at 59.92–59.99 game updates per second and 29.8–30.0 drawn FPS, returned safely from the Tech menu to combat, and preserved the original ordinary memory-card files. The RG28XX test has not established that the original compute fault occurs on that device; the measured rate is that tested encounter, not a general speed claim. These are hardware results for the separate private builds, not a claim that this portable source export was physically tested or that heavy combat now holds full speed.
+
+A game-free OpenGL ES 3.1 test compares the original synthetic RGBA8 texture bytes, the existing `packUnorm4x8` compute readback and `glReadPixels` byte-for-byte for 162 dimensions (including non-64-aligned widths and 640×480), 4,671,176 bytes total. It passed on software GLES. From a development machine with EGL/GLES headers and libraries:
+
+    cc -O2 tools/test_resident_readback.c -o /tmp/tos-test-resident-readback -lEGL -lGLESv2
+    EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 /tmp/tos-test-resident-readback
+
+Both normal and opt-in ARM64 source builds linked 136 targets, including the five existing game-free port tests; all five passed in each mode under ARM64 QEMU. The normal ELF does not contain the checkpoint takeback callback; the optional ELF does. Both modes cold-translated 3,576 functions from the locally supplied own-disc image and exited normally after 25 seconds of software-GLES startup. The existing game-free firmware ABI mock accepted separate `can` and `letgo`, then reverse-order takeback and guest clock rebase on the optional build. This is not physical CRIU serialization or a device performance claim.
+
+This is an exact synthetic byte check, not a hardware performance or checkpoint serialization benchmark. No private disc data, source derived from guest game code, saves, screenshots, logs, generated executables or cache are distributed.
